@@ -26,7 +26,6 @@ export function taskFromStep(
     steps: [],
     attachments: [],
     categories: [],
-    assignee: "",
     createdAt: now,
     order: newOnTop ? -Date.now() : Date.now(),
   };

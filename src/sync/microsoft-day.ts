@@ -24,15 +24,14 @@ const empty: Day = { day: "", postponed: "" };
 export interface MicrosoftDayPlan {
   items: Map<string, Item>;
   known: Set<string>;
+  skipped: Set<string>;
   choices: Resolution;
   send: (url: string, body?: object, version?: string) => Promise<Response>;
 }
 
 function targets(workspace: Workspace, state: SyncState) {
   const result: Target[] = [];
-  const lists = new Set(
-    workspace.lists.filter((l) => !l.owner).map((l) => l.id),
-  );
+  const lists = new Set(workspace.lists.map((l) => l.id));
   for (const task of workspace.tasks) {
     const binding = state.bindings[task.id];
     if (
@@ -175,11 +174,13 @@ export async function planMicrosoftDay(
   token: string,
   choices: Resolution = {},
   request: typeof fetch = fetch,
+  incremental = false,
 ): Promise<MicrosoftDayPlan> {
   const plan: MicrosoftDayPlan = {
     choices,
     items: new Map(),
     known: new Set(),
+    skipped: new Set(),
     async send(url, body, version) {
       const destination = new URL(url);
       if (
@@ -241,6 +242,29 @@ export async function planMicrosoftDay(
   }
   for (const target of [...all, ...removed]) {
     plan.known.add(target.remote);
+    const previous = state.myDay?.[target.task.id];
+    if (
+      incremental &&
+      known.has(target.task.id) &&
+      !previous &&
+      same(local(target.task), empty)
+    ) {
+      // A folder that denied the previous scan should not be polled every minute.
+      plan.skipped.add(target.remote);
+      continue;
+    }
+    if (
+      incremental &&
+      known.has(target.task.id) &&
+      previous?.remote === target.remote &&
+      same(local(target.task), {
+        day: previous.day,
+        postponed: previous.postponed ?? "",
+      })
+    ) {
+      plan.skipped.add(target.remote);
+      continue;
+    }
     const rows = folders.get(target.folder) ?? [];
     rows.push(target);
     folders.set(target.folder, rows);
@@ -249,7 +273,13 @@ export async function planMicrosoftDay(
     // A mailbox can expose Graph tasks but deny the corresponding Substrate
     // folder. Keep unavailable rows out of the write set and preserve edits.
     try {
-      await readFolder(plan, folder, rows);
+      if (incremental && rows.length === 1) {
+        const t = rows[0]!;
+        plan.items.set(
+          t.remote,
+          parse(await (await plan.send(itemUrl(t))).json(), t),
+        );
+      } else await readFolder(plan, folder, rows);
     } catch {
       /* pending after Graph reconciliation */
     }
@@ -293,6 +323,10 @@ export async function applyMicrosoftDay(
     }
   }
   for (const target of all) {
+    if (plan.skipped.has(target.remote)) {
+      if (!state.myDay?.[target.task.id]) pending++;
+      continue;
+    }
     let cloud = plan.items.get(target.remote);
     if (
       !cloud &&

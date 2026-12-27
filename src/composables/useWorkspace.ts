@@ -14,6 +14,7 @@ import { syncMicrosoft } from "../sync/microsoft";
 import {
   FieldConflict,
   type SyncState,
+  type CreateReview,
   type Resolution,
 } from "../sync/sync-engine";
 export function useWorkspace(session: Account) {
@@ -27,7 +28,10 @@ export function useWorkspace(session: Account) {
     message = ref("等待读取微软任务"),
     conflict = ref<FieldConflict["detail"]>(),
     automatic = ref(true);
+  const reviews = ref<CreateReview[]>([]);
+  const needsReview = ref(false);
   let choices: Resolution = {};
+  let interruptedDecision: Resolution = {};
   const offline = ref(!navigator.onLine);
   const syncExpired = ref(!!session.expired?.());
   function checkExpiry() {
@@ -63,12 +67,13 @@ export function useWorkspace(session: Account) {
     )
       return;
 
-    void sync("upload", true);
+    void sync("upload");
   }
   let disposed = false;
   let timer: ReturnType<typeof setInterval> | undefined;
   onScopeDispose(() => {
     disposed = true;
+    session.dispose?.();
     clearInterval(timer);
     clearInterval(expiryTimer);
     for (const name of events) window.removeEventListener(name, activity);
@@ -142,6 +147,8 @@ export function useWorkspace(session: Account) {
       try {
         Object.assign(workspace, data.workspace);
         state = microsoft ? data.sync : { bindings: {} };
+        needsReview.value = !!(state.pending || state.unconfirmed?.length);
+        reviews.value = [];
         if (account === "local") imports = data.imports;
         automatic.value = state.automatic !== false;
       } finally {
@@ -233,7 +240,11 @@ export function useWorkspace(session: Account) {
     void save();
     if (automatic.value) autoSync();
   }
-  async function sync(mode: "pull" | "upload", background = false) {
+  async function sync(
+    mode: "pull" | "upload",
+    full = false,
+    decision: Resolution = {},
+  ) {
     if (
       !microsoft ||
       offline.value ||
@@ -247,6 +258,8 @@ export function useWorkspace(session: Account) {
     offline.value = !navigator.onLine;
     if (offline.value) return;
     busy.value = true;
+    reviews.value = [];
+    interruptedDecision = {};
     message.value = "正在读取 Microsoft To Do…";
     let latest: { workspace: Workspace; sync: SyncState } | undefined;
     try {
@@ -283,26 +296,42 @@ export function useWorkspace(session: Account) {
         first ? "pull" : mode,
         checkpoint,
         validate,
-        choices,
+        { ...choices, ...decision },
         credentials.organization,
-        background && !first,
+        full,
         (text) => {
           message.value = text;
         },
       );
+      reviews.value = result.reviews;
       choices = {};
       conflict.value = undefined;
       message.value =
         (first || mode === "pull"
-          ? "已读取微软任务，本机共 " + snapshot.tasks.length + " 项"
+          ? (full ? "已完整核对微软任务，本机共 " : "已读取微软任务，本机共 ") +
+            snapshot.tasks.length +
+            " 项"
           : "已与微软核对，写入 " + result.writes + " 项") +
         " · " +
         new Date().toLocaleTimeString();
+      if (reviews.value.length)
+        message.value +=
+          "。有 " +
+          reviews.value.length +
+          " 项创建结果待核对，相关候选项和云端删除已暂缓";
       if (credentials.warning) message.value += "。" + credentials.warning;
-      if (!result.organizationAvailable)
-        message.value += "。分组、排序及我的一天未同步";
-      else if (result.pendingGroups || result.pendingDay)
-        message.value += "。分组或我的一天仍有待处理项";
+      if (result.groupsPaused)
+        message.value +=
+          "。缺少分组同步记录，已保留本机分组并暂停分组和排序同步";
+      if (!result.organizationAvailable) message.value += "。分组和排序未同步";
+      else if (result.pendingGroups) message.value += "。分组仍有待处理项";
+      if (!result.dayAvailable) message.value += "。我的一天未同步";
+      else if (result.pendingDay) message.value += "。我的一天仍有待处理项";
+      if (
+        (result.organizationAvailable && !result.layoutChecked) ||
+        (result.dayAvailable && !result.daysChecked)
+      )
+        message.value += "。分组和我的一天按需核对";
     } catch (e) {
       if (
         !navigator.onLine ||
@@ -312,7 +341,10 @@ export function useWorkspace(session: Account) {
           ))
       )
         disconnected();
-      if (e instanceof FieldConflict) conflict.value = e.detail;
+      if (e instanceof FieldConflict) {
+        interruptedDecision = decision;
+        conflict.value = e.detail;
+      }
       message.value = e instanceof Error ? e.message : String(e);
     } finally {
       if (latest && !disposed) {
@@ -324,6 +356,11 @@ export function useWorkspace(session: Account) {
           hydrating = false;
         }
       }
+      needsReview.value = !!(state.pending || state.unconfirmed?.length);
+      if (state.pending) {
+        reviews.value = [];
+        message.value += "。创建结果待核对，请先重新读取微软数据。";
+      }
       locked.value = false;
       busy.value = false;
     }
@@ -332,7 +369,7 @@ export function useWorkspace(session: Account) {
     if (!conflict.value || busy.value) return;
     choices[conflict.value.key] = side;
     conflict.value = undefined;
-    void sync("upload");
+    void sync("upload", false, interruptedDecision);
   }
   watch(
     workspace,
@@ -363,7 +400,6 @@ export function useWorkspace(session: Account) {
       steps: [],
       attachments: [],
       categories: [],
-      assignee: "",
       createdAt: new Date().toISOString(),
       completedAt: "",
       order: workspace.settings.newOnTop ? -Date.now() : Date.now(),
@@ -437,6 +473,8 @@ export function useWorkspace(session: Account) {
   }
   return {
     importHistory,
+    reviews,
+    needsReview,
     sync,
     busy,
     locked,

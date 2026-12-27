@@ -3,8 +3,6 @@ import assert from "node:assert/strict";
 import {
   readMicrosoftOrganization,
   applyMicrosoftOrganization,
-  commitMicrosoftFolderMove,
-  seedMicrosoftOrganization,
   type MicrosoftOrganization,
 } from "../src/sync/microsoft-groups.js";
 import type { TodoList, Workspace } from "../src/types/todo.js";
@@ -126,7 +124,7 @@ function fixture() {
     folders: [{ Id: "f", ParentFolderGroupId: "a", ChangeKey: "version1" }],
   };
   const merge = () => applyMicrosoftOrganization(workspace, state, org);
-  assert.deepEqual(merge(), { pending: 0, moves: [] });
+  assert.deepEqual(merge(), { pending: 0 });
   return { workspace, state, org, merge };
 }
 
@@ -138,30 +136,25 @@ test("local moves, renames, list and group order survive repeated pulls until re
   workspace.lists[0]!.order = 12;
   const edited = structuredClone(workspace);
   const plan = merge();
-  assert.deepEqual(plan.moves, [
-    { folderId: "f", expectedParent: "a", parent: "b", changeKey: "version1" },
-  ]);
+  assert.ok(plan.pending > 0);
   assert.deepEqual(merge(), plan);
   assert.deepEqual(workspace, edited);
   org.folders[0]!.ParentFolderGroupId = "b";
-  assert.deepEqual(merge().moves, []);
+  assert.ok(merge().pending > 0);
   assert.deepEqual(workspace, edited);
 });
 
-test("legacy workspaces do not lose a move before their first baseline", () => {
+test("missing baseline cannot silently overwrite an existing Microsoft layout", () => {
   const { workspace, state, merge } = fixture();
   delete state.organization;
   workspace.lists[0]!.groupId = "";
-  assert.equal(merge().moves[0]?.parent, null);
-  assert.equal(workspace.lists[0]!.groupId, "");
-  seedMicrosoftOrganization(workspace, state);
-  assert.equal(merge().pending, 1);
+  const snapshot = structuredClone(workspace);
+  assert.throws(merge, /缺少微软分组同步记录/);
+  assert.deepEqual(workspace, snapshot);
+  assert.equal(state.organization, undefined);
 });
-
-test("seeded import permits later official moves and renames", () => {
-  const { workspace, state, org, merge } = fixture();
-  delete state.organization;
-  seedMicrosoftOrganization(workspace, state);
+test("initial import permits later official moves and renames", () => {
+  const { workspace, org, merge } = fixture();
   org.groups[1]!.Name = "Cloud B";
   org.folders[0]!.ParentFolderGroupId = "b";
   assert.equal(merge().pending, 0);
@@ -197,7 +190,7 @@ test("preflight allows a remote list deletion and skips mutating the baseline", 
   org.folders = [];
   org.groups = [];
   const original = structuredClone({ workspace, state });
-  applyMicrosoftOrganization(workspace, state, org, workspace, {}, true);
+  applyMicrosoftOrganization(workspace, state, org, {}, true);
   assert.deepEqual({ workspace, state }, original);
   workspace.lists = [];
   applyMicrosoftOrganization(workspace, state, org);
@@ -221,48 +214,22 @@ test("membership conflicts resolve by exact value and present readable group nam
     workspace,
     state,
     org,
-    workspace,
     { [key]: "local" },
     true,
   );
   assert.equal(plan.pending, 1);
   assert.deepEqual(workspace, original);
-  applyMicrosoftOrganization(workspace, state, org, workspace, {
+  applyMicrosoftOrganization(workspace, state, org, {
     [key]: "remote",
   });
   assert.equal(workspace.lists[0]!.groupId, "");
 });
 
-test("move adapter refuses stale versions, verifies readback and never replays a confirmed move", async () => {
-  const { workspace, org, merge } = fixture();
-  workspace.lists[0]!.groupId = workspace.groups[1]!.id;
-  const move = merge().moves[0]!;
-  const read = async () => structuredClone(org);
-  let writes = 0;
-  const noop = async () => {
-    writes++;
-  };
-  await assert.rejects(
-    commitMicrosoftFolderMove({ ...move, changeKey: "old" }, read, noop),
-    /已更新/,
-  );
-  assert.equal(writes, 0);
-  await assert.rejects(commitMicrosoftFolderMove(move, read, noop), /尚未确认/);
-  assert.equal(merge().pending, 1);
-  await commitMicrosoftFolderMove(move, read, async (m) => {
-    writes++;
-    org.folders[0]!.ParentFolderGroupId = m.parent;
-  });
-  await commitMicrosoftFolderMove(move, read, noop);
-  assert.equal(writes, 2);
-  assert.equal(merge().pending, 0);
-});
-
-test("missing folders block destructive pulls and read-only lists cannot be moved remotely", () => {
+test("missing folders block destructive pulls and read-only changes remain pending", () => {
   const { workspace, org, merge } = fixture();
   workspace.lists[0]!.groupId = "";
   org.folders[0]!.IsOwner = false;
-  assert.deepEqual(merge(), { pending: 1, moves: [] });
+  assert.deepEqual(merge(), { pending: 1 });
   org.folders = [];
   assert.throws(merge, /缺少/);
 });

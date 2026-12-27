@@ -59,7 +59,6 @@ export interface Task {
   steps: Step[];
   attachments: Attachment[];
   categories: string[];
-  assignee: string;
   createdAt: string;
   completedAt: string;
   order: number;
@@ -73,9 +72,6 @@ export interface TodoList {
   color: string;
   groupId: string;
   order: number;
-  members?: string[];
-  owner?: string;
-  sharedVersion?: number;
 }
 export interface Group {
   id: string;
@@ -92,7 +88,6 @@ export interface Settings {
   showCompleted: boolean;
   showImportant: boolean;
   showPlanned: boolean;
-  showAssigned: boolean;
   dueToday: boolean;
   notifications: boolean;
 }
@@ -113,11 +108,6 @@ export interface ViewPreferences {
   color?: string;
   background?: "plain" | "mountains" | "coast" | "dusk";
 }
-export interface User {
-  id: string;
-  name: string;
-  email: string;
-}
 export const defaultSettings: Settings = {
   dark: false,
   confirmDelete: true,
@@ -129,7 +119,6 @@ export const defaultSettings: Settings = {
   showCompleted: true,
   showImportant: true,
   showPlanned: true,
-  showAssigned: true,
   dueToday: false,
   notifications: false,
 };

@@ -38,14 +38,15 @@ export type SavedAccount = {
   id: string;
   name: string;
   client: string;
-  lastUsed?: number;
-  offlineOnly?: boolean;
+  lastUsed: number;
 };
 export const inactivityLimit = 7 * 24 * 60 * 60 * 1000;
 export function expired(user: SavedAccount, now = Date.now()) {
   return (
-    user.lastUsed !== undefined &&
-    (!Number.isFinite(user.lastUsed) || now - user.lastUsed >= inactivityLimit)
+    !Number.isSafeInteger(user.lastUsed) ||
+    user.lastUsed <= 0 ||
+    user.lastUsed > now ||
+    now - user.lastUsed >= inactivityLimit
   );
 }
 function updateAccount(user: SavedAccount) {
@@ -66,13 +67,20 @@ export function savedAccounts(): SavedAccount[] {
     return [];
   }
   if (!Array.isArray(rows)) return [];
-  return rows.filter(
-    (a: SavedAccount) =>
-      typeof a?.id === "string" &&
-      a.id.startsWith("microsoft:") &&
-      typeof a.name === "string" &&
-      typeof a.client === "string",
-  );
+  return rows
+    .filter(
+      (a: SavedAccount) =>
+        typeof a?.id === "string" &&
+        a.id.startsWith("microsoft:") &&
+        typeof a.name === "string" &&
+        typeof a.client === "string",
+    )
+    .map(({ id, name, client, lastUsed }) => ({
+      id,
+      name,
+      client,
+      lastUsed,
+    }));
 }
 async function credential(
   user: SavedAccount,
@@ -86,8 +94,29 @@ async function credential(
     secret,
   });
 }
+// Serialize only vault operations. Network requests never hold the queue.
+let vaultTail = Promise.resolve();
+function withVault<T>(work: () => Promise<T>) {
+  const result = vaultTail.then(work);
+  vaultTail = result.then(
+    () => {},
+    () => {},
+  );
+  return result;
+}
+const sessions = new Map<string, AbortController>();
+function beginSession(id: string) {
+  sessions.get(id)?.abort();
+  const controller = new AbortController();
+  sessions.set(id, controller);
+  controller.signal.addEventListener("abort", () => sessions.delete(id), {
+    once: true,
+  });
+  return controller;
+}
 export async function forget(user: SavedAccount) {
-  await credential(user, "delete");
+  sessions.get(user.id)?.abort();
+  await withVault(() => credential(user, "delete"));
   if (localStorage.getItem(activeKey) === user.id)
     localStorage.removeItem(activeKey);
   localStorage.setItem(
@@ -97,22 +126,40 @@ export async function forget(user: SavedAccount) {
 }
 export async function restore(user: SavedAccount, resume = false) {
   if (expired(user)) {
-    await credential(user, "delete").catch(() => {});
-    throw Error("已连续 7 天未使用，请重新登录微软账号。");
+    if (
+      Number.isSafeInteger(user.lastUsed) &&
+      user.lastUsed > 0 &&
+      user.lastUsed <= Date.now() - inactivityLimit
+    )
+      await withVault(() => credential(user, "delete")).catch(() => {});
+    throw Error("登录记录无效或已连续 7 天未使用，请重新登录微软账号。");
   }
   if (globalThis.navigator?.onLine === false)
     throw Error("离线时只能使用永久离线区。");
-  if (user.offlineOnly && !resume)
-    throw Error("请选择永久离线区或手动恢复微软同步。");
-  const refresh = await credential(user, "load");
-  if (!refresh) throw Error("未找到此账号的登录凭据，请重新登录。");
-  const current = { ...user, offlineOnly: false };
-  if (resume || !globalThis.document?.hidden || current.lastUsed === undefined)
-    current.lastUsed = Date.now();
+  const controller = beginSession(user.id);
+  const refresh = await withVault(() => credential(user, "load")).catch(
+    (error) => {
+      controller.abort();
+      throw error;
+    },
+  );
+  controller.signal.throwIfAborted();
+  if (!refresh) {
+    controller.abort();
+    throw Error("未找到此账号的登录凭据，请重新登录。");
+  }
+  const current = {
+    id: user.id,
+    name: user.name,
+    client: user.client,
+    lastUsed: user.lastUsed,
+  };
+  if (resume || !globalThis.document?.hidden) current.lastUsed = Date.now();
   updateAccount(current);
-  return session(current, refresh);
+  return session(current, refresh, controller);
 }
 export type Account = {
+  dispose?: () => void;
   expired?: () => boolean;
   touch?: () => void;
   warning?: string;
@@ -182,18 +229,36 @@ export async function login(
     client: client_id,
     lastUsed: Date.now(),
   };
-  const account = session(user, token.refresh_token, token);
+  const controller = beginSession(user.id);
+  const account = session(user, token.refresh_token, controller, token);
+  const pending = AbortSignal.any([signal, controller.signal]);
   try {
     if (!token.refresh_token) throw Error();
-    await credential(user, "save", token.refresh_token);
-    localStorage.setItem(
-      indexKey,
-      JSON.stringify([
-        user,
-        ...savedAccounts().filter((a) => a.id !== user.id),
-      ]),
-    );
+    await withVault(async () => {
+      pending.throwIfAborted();
+      const previous = await credential(user, "load");
+      pending.throwIfAborted();
+      await credential(user, "save", token.refresh_token);
+      try {
+        pending.throwIfAborted();
+        localStorage.setItem(
+          indexKey,
+          JSON.stringify([
+            user,
+            ...savedAccounts().filter((a) => a.id !== user.id),
+          ]),
+        );
+      } catch (error) {
+        if (previous) await credential(user, "save", previous);
+        else await credential(user, "delete");
+        throw error;
+      }
+    });
   } catch {
+    if (pending.aborted) {
+      controller.abort();
+      pending.throwIfAborted();
+    }
     account.warning = "未能保存登录凭据，下次启动可能需要重新登录。";
   }
   return account;
@@ -215,8 +280,10 @@ async function identity(access: string, signal?: AbortSignal) {
 function session(
   user: SavedAccount,
   refresh: string,
+  controller: AbortController,
   token?: { access_token: string; expires_in: number },
 ): Account {
+  const { signal } = controller;
   const client_id = user.client;
   let expires = token ? Date.now() + token.expires_in * 1000 : 0,
     graph = token?.access_token || "";
@@ -227,15 +294,20 @@ function session(
     orgExpires = 0;
   async function renew(requested: string) {
     if (!refresh) throw Error("微软登录已过期，请重新登录。");
-    const next = await post({
-      client_id,
-      grant_type: "refresh_token",
-      refresh_token: refresh,
-      scope: requested,
-    });
+    const next = await post(
+      {
+        client_id,
+        grant_type: "refresh_token",
+        refresh_token: refresh,
+        scope: requested,
+      },
+      signal,
+    );
+    signal.throwIfAborted();
     if (!next.access_token) throw Error("授权已到期，请重新登录。");
     if (requested === scope && !verified) {
-      const me = await identity(next.access_token);
+      const me = await identity(next.access_token, signal);
+      signal.throwIfAborted();
       if ("microsoft:" + me.id !== user.id)
         throw Error("微软账号与本机工作区不匹配，已暂停同步。");
       verified = true;
@@ -243,24 +315,31 @@ function session(
     if (next.refresh_token) {
       refresh = next.refresh_token;
       try {
-        await credential(user, "save", refresh);
+        await withVault(() => {
+          signal.throwIfAborted();
+          return credential(user, "save", refresh);
+        });
         warning = "";
       } catch {
         warning = "续期凭据未保存，下次启动可能需要重新登录。";
       }
     }
+    signal.throwIfAborted();
     return next;
   }
   return {
     ...user,
+    dispose: () => controller.abort(),
     expired: () => expired(user),
     touch: () => {
       const now = Date.now();
-      if (expired(user, now) || now - (user.lastUsed ?? 0) < 1000) return;
+      if (signal.aborted || expired(user, now) || now - user.lastUsed < 1000)
+        return;
       user.lastUsed = now;
       updateAccount(user);
     },
     tokens: async () => {
+      signal.throwIfAborted();
       if (expired(user))
         throw Error("已连续 7 天未使用，请重新登录以恢复同步。");
       if (Date.now() + 120000 > expires) {
@@ -280,6 +359,7 @@ function session(
           orgExpires = Date.now() + 600000;
         }
       }
+      signal.throwIfAborted();
       return { graph, organization, warning };
     },
   };

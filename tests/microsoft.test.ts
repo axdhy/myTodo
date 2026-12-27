@@ -78,7 +78,7 @@ test("Graph delta follows pages, reuses opaque link, applies tombstones and rese
   assert.ok(urls[2]!.endsWith("token=opaque"));
   assert.ok(urls[4]!.endsWith("/lists/delta"));
 });
-test("automatic sync reuses complete clean families only, and manual reads revalidate all tasks", async () => {
+test("incremental sync reuses clean families, explicit full reads revalidate all tasks", async () => {
   const list = {
     id: "l",
     displayName: "Tasks",
@@ -93,6 +93,12 @@ test("automatic sync reuses complete clean families only, and manual reads reval
   const client = new GraphClient("fake", async (input, options) => {
     assert.equal(options?.method, "GET");
     const url = new URL(String(input));
+    if (url.pathname === lists + "/delta")
+      return json({
+        value: url.search ? [] : [list],
+        "@odata.deltaLink":
+          "https://graph.microsoft.com" + lists + "/delta?cursor=1",
+      });
     if (url.pathname === lists) return json({ value: [list] });
     if (url.pathname === lists + "/l") return json(list);
     if (url.pathname === path + "/delta" || url.pathname === path)
@@ -244,7 +250,7 @@ test("Graph mapping imports default inbox, sanitizes notes, preserves raw recurr
   const remote = await graphRemote(client, w, [], undefined, false, (text) =>
     updates.push(text),
   ).read(state);
-  assert.equal(updates.at(-1), "清单 1/1 · 任务 1/1");
+  assert.equal(updates.at(-1), "清单 1/1 · 已核对 1/1 · 读取详情 1");
   assert.ok("inbox" in state.bindings);
   const task = remote.find((e) => e.kind === "task")!;
   assert.equal((task.fields.body as any).content, "<p>Hello</p>");

@@ -16,8 +16,21 @@ try {
     if ($LASTEXITCODE) { throw 'Web build failed' }
 
     $lockMode = if ($Frozen) { '--frozen' } else { '--locked' }
-    cargo build --release $lockMode --manifest-path desktop/Cargo.toml
-    if ($LASTEXITCODE) { throw 'Desktop build failed' }
+    $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $flags = @()
+        if ($previousFlags) { $flags += $previousFlags.Split([char]31) }
+        elseif ($env:RUSTFLAGS) { $flags += $env:RUSTFLAGS.Trim() -split '\s+' }
+        $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+        $flags += "--remap-path-prefix=$((Resolve-Path $cargoHome).Path)=/cargo"
+        $flags += "--remap-path-prefix=$PSScriptRoot=/myTodo"
+        $flags += "--remap-path-prefix=$((Resolve-Path $library).Path)=/rust-desktop"
+        $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+        cargo build --release $lockMode --manifest-path desktop/Cargo.toml
+        if ($LASTEXITCODE) { throw 'Desktop build failed' }
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
+    }
 
     $release = New-Item -ItemType Directory -Force -Path './release'
     Copy-Item -LiteralPath './desktop/target/release/mytodo-desktop.exe' -Destination './release/myTodo.exe' -Force

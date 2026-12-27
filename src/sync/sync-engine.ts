@@ -1,4 +1,4 @@
-import { stepNotePrefix } from "./step-notes.js";
+import { stepNotePrefix, withoutStepNotes } from "./step-notes.js";
 import isDeepStrictEqual from "fast-deep-equal";
 import { createHash, randomUUID } from "./platform.js";
 
@@ -20,8 +20,35 @@ export interface Binding {
   parent: string;
   kind: Entity["kind"];
 }
+interface PendingCreate {
+  id: string;
+  kind: Entity["kind"];
+  parent: string;
+  fields: Fields;
+  attempt: string;
+}
+export interface CreateReview {
+  title: string;
+  parent: string;
+  kind: Entity["kind"];
+  retryKey: string;
+  candidates: {
+    key: string;
+    title: string;
+    created: string;
+    reference: string;
+  }[];
+}
 export interface SyncState {
   automatic?: boolean;
+  layoutCheck?: {
+    at: number;
+    signature: string;
+    available: boolean;
+    pending: number;
+  };
+  dayCheck?: number;
+  detailCheck?: number;
   myDay?: Record<string, { remote: string; day: string; postponed?: string }>;
   groupCreate?: { id: string; name: string; order: string; remote?: string };
   bindings: Record<string, Binding>;
@@ -29,7 +56,8 @@ export interface SyncState {
     groups: { id: string; name: string }[];
     folders: { id: string; groupId: string; order: number }[];
   };
-  pending?: { id: string; kind: string; parent: string };
+  pending?: PendingCreate;
+  unconfirmed?: PendingCreate[];
   lastSync?: string;
   delta?: Record<string, { url: string; items: Record<string, any> }>;
 }
@@ -247,8 +275,125 @@ function deletionPlans(
   }
   return { covered, restore, remove };
 }
-// Each successful remote operation is checkpointed before the next one. A lost
-// create response is deliberately blocked, since Graph POST has no idempotency key.
+function label(fields: Fields) {
+  return String(
+    fields.title ||
+      fields.displayName ||
+      fields.name ||
+      fields.extensionName ||
+      "未命名",
+  );
+}
+
+// A POST may have succeeded even if its reply never arrived. Only an explicit
+// choice against the same fresh snapshot may link it or authorize another POST.
+function reconcileCreates(
+  local: Map<string, Entity>,
+  incoming: Entity[],
+  state: SyncState,
+  choices: Resolution,
+  mode: "pull" | "upload",
+) {
+  const queue = [...(state.unconfirmed ?? [])];
+  if (state.pending) queue.push(state.pending);
+  const reviews: CreateReview[] = [];
+  const held = new Set<string>();
+  const hidden = new Set<string>();
+  if (!queue.length) return { cloud: incoming, held, reviews };
+  const bound = new Set(Object.values(state.bindings).map((b) => b.remote));
+  const remaining: PendingCreate[] = [];
+  // Graph assigns temporary local step IDs on each read until binding.
+  const nativeSteps = new Map(
+    incoming
+      .filter((e) => e.kind === "step" && e.localId)
+      .map((e) => [e.localId, e.id]),
+  );
+  const fingerprint = (e: Entity) => [
+    e.id,
+    Object.entries(e.fields)
+      .map(([field, value]) => [
+        field.startsWith(stepNotePrefix)
+          ? (nativeSteps.get(field.slice(stepNotePrefix.length)) ?? field)
+          : field,
+        value,
+      ])
+      .sort(([a], [b]) => String(a).localeCompare(String(b))),
+    e.raw?.["@odata.etag"],
+  ];
+  for (const attempt of queue) {
+    const row = local.get(attempt.id);
+    // A discarded draft must never delete an unconfirmed cloud copy.
+    if (!row) continue;
+    if (row.kind !== attempt.kind || state.bindings[row.id])
+      throw new SyncConflict("待核对的创建记录与本机数据不一致。");
+    const parent = attempt.parent ? state.bindings[attempt.parent]?.remote : "";
+    const possible = incoming
+      .filter(
+        (e) =>
+          e.kind === row.kind &&
+          e.parent === parent &&
+          !bound.has(e.id) &&
+          (e.kind !== "list" ||
+            (e.raw?.isOwner !== false &&
+              (!e.raw?.wellknownListName ||
+                e.raw.wellknownListName === "none"))) &&
+          (e.kind !== "attachment" || equal(row.fields, e.fields)),
+      )
+      .sort((a, b) => a.id.localeCompare(b.id));
+    const key = createHash("sha256")
+      .update(
+        JSON.stringify([
+          "create",
+          attempt,
+          row.parent,
+          row.fields,
+          possible.map(fingerprint),
+        ]),
+      )
+      .digest("hex");
+    const candidates = possible.map((e, i) => ({
+      key: key + "-" + i,
+      title: label(e.fields),
+      created: String(e.raw?.createdDateTime || e.fields.createdDateTime || ""),
+      reference: e.id.split("/").at(-1)!.slice(-10),
+    }));
+    const link = candidates.findIndex((c) => choices[c.key] === "remote");
+    if (mode === "upload" && link >= 0 && row.parent === attempt.parent) {
+      const match = possible[link]!;
+      state.bindings[row.id] = {
+        remote: match.id,
+        parent: row.parent,
+        kind: row.kind,
+        base: attempt.fields ?? {},
+        raw: match.raw,
+      };
+      bound.add(match.id);
+      hidden.delete(match.id);
+      continue;
+    }
+    if (mode === "upload" && choices[key] === "local") continue;
+    remaining.push(attempt);
+    held.add(row.id);
+    for (const e of possible) hidden.add(e.id);
+    reviews.push({
+      title: label(row.fields),
+      kind: row.kind,
+      parent: label(local.get(row.parent)?.fields ?? { displayName: "清单" }),
+      retryKey: key,
+      candidates: row.parent === attempt.parent ? candidates : [],
+    });
+  }
+  delete state.pending;
+  if (remaining.length) state.unconfirmed = remaining;
+  else delete state.unconfirmed;
+  // Lists, tasks and their children may arrive in any order.
+  for (let i = 0; i < 2; i++) {
+    for (const e of incoming) if (hidden.has(e.parent)) hidden.add(e.id);
+    for (const e of local.values()) if (held.has(e.parent)) held.add(e.id);
+  }
+  return { cloud: incoming.filter((e) => !hidden.has(e.id)), held, reviews };
+}
+
 export async function synchronize(
   local: Entity[],
   state: SyncState,
@@ -261,12 +406,17 @@ export async function synchronize(
   ) => void | Promise<void>,
   choices: Resolution = {},
 ) {
-  if (state.pending)
-    throw new SyncConflict(
-      "上次创建结果不确定，请核对 Microsoft To Do 后再恢复同步，避免重复创建。",
-    );
-  const cloud = await remote.read(state);
+  const incoming = await remote.read(state);
   const byLocal = new Map(local.map((e) => [e.id, e]));
+  if (new Set(incoming.map((e) => e.id)).size !== incoming.length)
+    throw new SyncConflict("同步标识重复，暂不修改双方数据。");
+  const { cloud, held, reviews } = reconcileCreates(
+    byLocal,
+    incoming,
+    state,
+    choices,
+    mode,
+  );
   const reverse = new Map(
     Object.entries(state.bindings).map(([id, b]) => [b.remote, id]),
   );
@@ -277,7 +427,6 @@ export async function synchronize(
   );
   if (
     byLocal.size !== local.length ||
-    new Set(cloud.map((e) => e.id)).size !== cloud.length ||
     remoteIds.size !== reverse.size ||
     Object.keys(state.bindings).length !==
       new Set(Object.values(state.bindings).map((b) => b.remote)).size
@@ -332,7 +481,7 @@ export async function synchronize(
     if (
       b?.kind === "list" &&
       r?.raw?.isOwner === false &&
-      (!l || !equal(l.fields, r.fields))
+      (!l || (!equal(l.fields, b.base) && !equal(l.fields, r.fields)))
     )
       throw new SyncConflict(
         "他人拥有的微软清单不能改名或删除；任务操作按共享权限执行。",
@@ -425,12 +574,18 @@ export async function synchronize(
     (a, b) => rank(a.value.kind) - rank(b.value.kind),
   )) {
     const e = a.value;
-    if (mode === "pull" && !a.remote) continue;
+    if (held.has(e.id) || (mode === "pull" && !a.remote)) continue;
     const parent = e.parent ? state.bindings[e.parent]?.remote : "";
     if (e.parent && !parent)
       throw new SyncConflict("父级尚未同步，请先上传父级清单。");
     if (!a.remote) {
-      state.pending = { id: e.id, kind: e.kind, parent: e.parent };
+      state.pending = {
+        id: e.id,
+        kind: e.kind,
+        parent: e.parent,
+        attempt: randomUUID(),
+        fields: e.kind === "task" ? withoutStepNotes(e.fields) : e.fields,
+      };
       await commit(true);
       let id: string;
       try {
@@ -490,7 +645,9 @@ export async function synchronize(
   for (const [root, tree] of plans.remove) {
     const b = state.bindings[root]!;
     const inCloud = translated.has(root);
-    if (inCloud && mode === "pull") continue; // retain a local deletion until upload
+    // A cross-list move is create-then-delete. Keep the source until
+    // the destination is confirmed, including after process restart.
+    if (inCloud && (mode === "pull" || reviews.length)) continue;
     if (inCloud) {
       await remote.remove(
         b.kind,
@@ -512,7 +669,7 @@ export async function synchronize(
     );
   state.lastSync = new Date().toISOString();
   await checkpoint([...byLocal.values()], state, true);
-  return { writes, entities: [...byLocal.values()], state };
+  return { writes, entities: [...byLocal.values()], state, reviews };
 }
 function rank(kind: Entity["kind"]) {
   return kind === "list" ? 0 : kind === "task" ? 1 : 2;

@@ -221,7 +221,6 @@ export async function writeMicrosoftOrganization(
   }
   const eligible = w.lists.filter(
     (l) =>
-      !l.owner &&
       l.id !== "inbox" &&
       (!l.wellknownListName || l.wellknownListName === "none") &&
       native(state, l.id),

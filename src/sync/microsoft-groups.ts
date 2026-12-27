@@ -107,72 +107,23 @@ export async function readMicrosoftOrganization(
 type Layout = Pick<Workspace, "lists" | "groups">;
 type Baseline = NonNullable<SyncState["organization"]>;
 const isMicrosoft = (g: { id: string }) => g.id.startsWith(groupPrefix);
+export function missingGroupBaseline(workspace: Layout, state: SyncState) {
+  return (
+    !state.organization &&
+    (workspace.groups.some(isMicrosoft) || !!state.groupCreate)
+  );
+}
 const byId = <T extends { id: string }>(rows: T[]) =>
   new Map(rows.map((row) => [row.id, row]));
-
-// Only seed from a known, unedited full import. Never infer a baseline from
-// the current workspace after a user may have moved or renamed something.
-export function seedMicrosoftOrganization(workspace: Layout, state: SyncState) {
-  state.organization ??= {
-    groups: workspace.groups
-      .filter(isMicrosoft)
-      .map(({ id, name }) => ({ id, name })),
-    folders: workspace.lists
-      .filter((l) => !l.owner && state.bindings[l.id]?.kind === "list")
-      .map(({ id, groupId, order }) => ({ id, groupId, order })),
-  };
-}
-
-export interface MicrosoftFolderMove {
-  readonly folderId: string;
-  readonly expectedParent: string | null;
-  readonly parent: string | null;
-  readonly changeKey: string;
-}
-
-// Unlike tasks, folders can accept a stale ChangeKey. Re-read immediately
-// before changing just the requested fields and confirm the result.
-export async function commitMicrosoftFolderMove(
-  move: MicrosoftFolderMove,
-  read: () => Promise<MicrosoftOrganization>,
-  writeIfUnchanged: (move: MicrosoftFolderMove) => Promise<void>,
-) {
-  const check = (organization: MicrosoftOrganization) => {
-    const folder = organization.folders.find((f) => f.Id === move.folderId);
-    if (
-      !folder ||
-      folder.IsDefaultFolder ||
-      folder.IsOwner === false ||
-      (move.parent && !organization.groups.some((g) => g.Id === move.parent))
-    )
-      throw new SyncConflict("列表或目标分组不可用，请重新拉取微软数据。");
-    return folder;
-  };
-  const current = await read();
-  const folder = check(current);
-  if ((folder.ParentFolderGroupId || null) === move.parent) return current;
-  if (
-    !move.changeKey ||
-    move.changeKey !== folder.ChangeKey ||
-    (folder.ParentFolderGroupId || null) !== move.expectedParent
-  )
-    throw new SyncConflict("微软列表已更新，请核对最新归属后重试。");
-  await writeIfUnchanged(move);
-  const confirmed = await read();
-  if ((check(confirmed).ParentFolderGroupId || null) !== move.parent)
-    throw new SyncConflict("微软尚未确认分组移动，已保留本站修改。");
-  return confirmed;
-}
 
 const newestFirst = (a: FolderGroup | Folder, b: FolderGroup | Folder) =>
   (b.OrderDateTime || "").localeCompare(a.OrderDateTime || "");
 
-// A move is only a proposal until confirmed by the write adapter.
+// Preflight detects conflicts without advancing the last confirmed layout.
 export function applyMicrosoftOrganization(
   workspace: Layout,
   state: SyncState,
   organization: MicrosoftOrganization,
-  previous?: Layout,
   choices: Resolution = {},
   preflight = false,
 ) {
@@ -199,7 +150,6 @@ export function applyMicrosoftOrganization(
     });
   }
   const groups = [...organization.groups].sort(newestFirst);
-  const remoteIds = new Map(groups.map((g) => [localId(g.Id), g.Id]));
   const folders = new Map(
     [...organization.folders]
       .sort(newestFirst)
@@ -211,13 +161,9 @@ export function applyMicrosoftOrganization(
   };
   const local = byId(workspace.groups.filter(isMicrosoft));
   const remote = byId(cloud.groups);
-  // Legacy databases did not record the last organization. Preserve edits
-  // to already imported groups until a fresh reference is available.
-  const legacy = !state.organization && local.size > 0;
-  const base = state.organization ?? {
-    groups: legacy ? cloud.groups.filter((g) => local.has(g.id)) : [],
-    folders: [],
-  };
+  if (missingGroupBaseline(workspace, state))
+    throw new SyncConflict("缺少微软分组同步记录，已保留本机分组并暂停同步。");
+  const base = state.organization ?? { groups: [], folders: [] };
   const original = byId(base.groups);
   const names = new Map<string, string>();
   let pending = workspace.groups.filter((g) => !isMicrosoft(g)).length;
@@ -274,12 +220,10 @@ export function applyMicrosoftOrganization(
   });
   const available = byId(nextGroups);
   const prior = byId(base.folders);
-  const before = byId(previous?.lists ?? workspace.lists);
   const skipped = new Set<string>();
-  const moves: MicrosoftFolderMove[] = [];
   const nextLists = workspace.lists.map((list) => {
     const binding = state.bindings[list.id];
-    if (list.owner || binding?.kind !== "list") return list;
+    if (binding?.kind !== "list") return list;
     const folder = folders.get(
       decodeURIComponent(binding.remote.split("/").at(-1)!),
     );
@@ -304,9 +248,7 @@ export function applyMicrosoftOrganization(
       order: folder.order,
     };
     cloud.folders.push(current);
-    const original =
-      prior.get(list.id) ??
-      (legacy && before.has(list.id) ? current : undefined);
+    const original = prior.get(list.id);
     const groupId = original
       ? merge(
           original.groupId,
@@ -329,25 +271,6 @@ export function applyMicrosoftOrganization(
         ? list.order
         : current.order;
     if (groupId !== current.groupId || order !== current.order) pending++;
-    if (
-      original &&
-      groupId !== current.groupId &&
-      (!groupId || remoteIds.has(groupId)) &&
-      list.id !== "inbox" &&
-      !folder.IsDefaultFolder &&
-      list.isOwner !== false &&
-      folder.IsOwner !== false &&
-      (!list.wellknownListName || list.wellknownListName === "none") &&
-      typeof folder.ChangeKey === "string" &&
-      folder.ChangeKey
-    ) {
-      moves.push({
-        folderId: folder.Id,
-        expectedParent: folder.ParentFolderGroupId || null,
-        parent: groupId ? remoteIds.get(groupId)! : null,
-        changeKey: folder.ChangeKey,
-      });
-    }
     return { ...list, groupId, order };
   });
   if (
@@ -367,5 +290,5 @@ export function applyMicrosoftOrganization(
     workspace.lists = nextLists;
     state.organization = cloud;
   }
-  return { pending, moves };
+  return { pending };
 }

@@ -98,7 +98,7 @@ function fixture() {
       });
     if (path.endsWith("/lists/l")) return json(list);
     if (path.endsWith("/lists") || path.endsWith("/lists/delta"))
-      return json({ value: [list] });
+      return json({ value: [list], "@odata.deltaLink": url.href });
     throw new Error(`Unexpected GET ${path}`);
   });
   const w = emptyWorkspace();
@@ -120,7 +120,6 @@ function fixture() {
     stepNotes: { a: "Note A\nsecond line", b: "Note B" },
     attachments: [],
     categories: [],
-    assignee: "",
     createdAt: "2026-11-01T00:00:00Z",
     completedAt: "",
     order: 0,

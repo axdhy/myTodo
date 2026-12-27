@@ -255,3 +255,19 @@ test("stale writes, rejected writes and readback mismatches never advance the ba
     assert.equal(f.saved(), 1);
   }
 });
+test("incremental My Day skips clean folders, reads individual edits and rechecks removals", async () => {
+  const f = fixture();
+  await f.apply(await f.plan());
+  const next = () =>
+    planMicrosoftDay(f.workspace, f.state, "test", {}, f.request, true);
+  f.calls.length = 0;
+  await f.apply(await next());
+  assert.deepEqual(f.calls, []);
+  f.task.myDay = today;
+  await f.apply(await next());
+  assert.deepEqual(f.calls, ["GET", "GET", "PATCH", "GET"]);
+  f.calls.length = 0;
+  f.workspace.tasks = [];
+  await next();
+  assert.deepEqual(f.calls, ["GET"]);
+});

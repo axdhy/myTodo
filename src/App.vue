@@ -61,7 +61,10 @@ async function choose(user: SavedAccount, signOut = false) {
 }
 const local = { id: "local", name: "永久离线" };
 function enter(user: Account) {
-  if (user.id !== "local" && !navigator.onLine) user = local;
+  if (user.id !== "local" && !navigator.onLine) {
+    user.dispose?.();
+    user = local;
+  }
   if (
     account.value?.id !== user.id &&
     location.hash &&
@@ -87,8 +90,7 @@ async function startup() {
     if (!online.value || id === local.id) enter(local);
     else if (id && isTauri()) {
       const user = remembered.value.find((a) => a.id === id);
-      if (user?.offlineOnly) enter(local);
-      else if (user) enter(await restore(user));
+      if (user) enter(await restore(user));
     }
   } catch (e) {
     error.value = String(e);
@@ -117,9 +119,8 @@ async function signIn() {
         "此设备暂时无法使用 Microsoft 登录。你仍可使用本机工作区。",
       );
     const user = await login(client, pending.signal);
-    if (!pending.signal.aborted) {
-      enter(user);
-    }
+    if (pending.signal.aborted) user.dispose?.();
+    else enter(user);
   } catch (e) {
     if (!pending.signal.aborted)
       error.value = e instanceof Error ? e.message : String(e);
@@ -163,14 +164,7 @@ function cancel() {
         <template v-if="online"
           ><div v-for="user in remembered" :key="user.id" class="remembered">
             <button @click="choose(user)" :title="user.name">
-              {{ user.name
-              }}{{
-                expired(user)
-                  ? " · 重新登录"
-                  : user.offlineOnly
-                    ? " · 恢复同步"
-                    : ""
-              }}
+              {{ user.name }}{{ expired(user) ? " · 重新登录" : "" }}
             </button>
 
             <button

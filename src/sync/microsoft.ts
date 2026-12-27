@@ -19,6 +19,7 @@ import isDeepStrictEqual from "fast-deep-equal";
 import { createHash, randomUUID } from "./platform.js";
 import {
   readMicrosoftOrganization,
+  missingGroupBaseline,
   applyMicrosoftOrganization,
   localId as groupId,
 } from "./microsoft-groups.js";
@@ -288,7 +289,7 @@ export class GraphClient {
         if (
           e instanceof GraphError &&
           e.status === 410 &&
-          url !== path + "/delta" &&
+          !!previous &&
           !restarted
         ) {
           restarted = true;
@@ -656,8 +657,9 @@ export function workspaceEntities(
   state: SyncState,
   user?: string,
 ): Entity[] {
-  const lists = w.lists.filter((l) => !l.owner);
-  const tasks = w.tasks.filter((t) => lists.some((l) => l.id === t.listId));
+  const lists = w.lists;
+  const ids = new Set(lists.map((l) => l.id));
+  const tasks = w.tasks.filter((t) => ids.has(t.listId));
   return [
     ...lists.map((l) => ({
       id: l.id,
@@ -721,121 +723,112 @@ export function workspaceEntities(
 }
 export function applyEntities(w: Workspace, entities: Entity[]) {
   const oldTasks = new Map(w.tasks.map((t) => [t.id, t]));
-  w.lists = [
-    ...w.lists.filter((l) => l.owner),
-    ...entities
-      .filter((e) => e.kind === "list")
-      .map((e, i) => ({
-        ...(w.lists.find((l) => l.id === e.id) || {
-          color: "#5d70ba",
-          groupId: "",
-          order: i,
-        }),
-        id: e.id,
-        name: String(e.fields.displayName),
-        isOwner: e.raw?.isOwner as boolean | undefined,
-        isShared: e.raw?.isShared as boolean | undefined,
-        wellknownListName: e.raw?.wellknownListName as string | undefined,
-      })),
-  ];
-  w.tasks = [
-    ...w.tasks.filter((t) => w.lists.some((l) => l.owner && l.id === t.listId)),
-    ...entities
-      .filter((e) => e.kind === "task")
-      .map((e, i): Task => {
-        const f = e.fields,
-          old = oldTasks.get(e.id);
-        return {
-          myDay: "",
-          assignee: "",
-          order: i,
-          ...old,
-          createdAt: String(
-            e.raw?.createdDateTime ||
-              old?.createdAt ||
-              new Date().toISOString(),
-          ),
-          attachments: entities
-            .filter((x) => x.kind === "attachment" && x.parent === e.id)
-            .map((x) => ({
-              id: x.id,
-              dataUrl: String(
-                x.raw?.dataUrl ||
-                  old?.attachments.find((a) => a.id === x.id)?.dataUrl ||
-                  "",
-              ),
-              name: String(x.fields.name),
-              size: Number(x.fields.size),
-              contentType: String(x.fields.contentType),
-              contentHash: String(x.fields.contentHash),
-              lastModifiedAt: x.raw?.lastModifiedDateTime as string | undefined,
-              remote: !!x.raw,
-            })),
-          id: e.id,
-          listId: e.parent,
-          title: String(f.title),
-          status: f.status as Task["status"],
-          importance: f.importance as Task["importance"],
-          start: reminder(f.startDateTime),
-          recurrence: f.recurrence as Task["recurrence"],
-          lastModifiedAt: e.raw?.lastModifiedDateTime as string | undefined,
-          bodyLastModifiedAt: e.raw?.bodyLastModifiedDateTime as
-            string | undefined,
-          hasAttachments: e.raw?.hasAttachments as boolean | undefined,
-          completed: f.status === "completed",
-          completedAt: (f.completedDateTime as any)?.dateTime || "",
-          important: f.importance === "high",
-          note: sanitizeNote((f.body as any)?.content || ""),
-          stepNotes: Object.fromEntries(
-            Object.entries(f)
-              .filter(
-                ([key, value]) =>
-                  key.startsWith(stepNotePrefix) &&
-                  typeof value === "string" &&
-                  value,
-              )
-              .map(([key, value]) => [
-                key.slice(stepNotePrefix.length),
-                String(value),
-              ]),
-          ),
-          due: day(f.dueDateTime),
-          reminder: f.isReminderOn ? reminder(f.reminderDateTime) : "",
-          repeatEvery: undefined,
-          repeatUnit: undefined,
-          ...repeat(f.recurrence),
-          categories: f.categories as string[],
-          sources: entities
-            .filter((x) => x.kind === "resource" && x.parent === e.id)
-            .map((x) => ({
-              id: x.id,
-              applicationName: String(x.fields.applicationName || ""),
-              displayName: String(x.fields.displayName || ""),
-              externalId: String(x.fields.externalId || ""),
-              webUrl: String(x.fields.webUrl || ""),
-            })),
-          extensions: entities
-            .filter((x) => x.kind === "extension" && x.parent === e.id)
-            .map((x) => {
-              const { extensionName, ...data } = x.fields;
-              return { id: x.id, extensionName: String(extensionName), data };
-            }),
-          singleValueProperties: (f.singleValueExtendedProperties ||
-            []) as Task["singleValueProperties"],
-          steps: entities
-            .filter((s) => s.kind === "step" && s.parent === e.id)
-            .map((s) => ({
-              id: s.id,
-              title: String(s.fields.displayName),
-              completed: !!s.fields.isChecked,
-              createdAt: (s.fields.createdDateTime || undefined) as
-                string | undefined,
-              checkedAt: (s.fields.checkedDateTime || undefined) as
-                string | undefined,
-            })),
-        };
+  w.lists = entities
+    .filter((e) => e.kind === "list")
+    .map((e, i) => ({
+      ...(w.lists.find((l) => l.id === e.id) || {
+        color: "#5d70ba",
+        groupId: "",
+        order: i,
       }),
-  ];
+      id: e.id,
+      name: String(e.fields.displayName),
+      isOwner: e.raw?.isOwner as boolean | undefined,
+      isShared: e.raw?.isShared as boolean | undefined,
+      wellknownListName: e.raw?.wellknownListName as string | undefined,
+    }));
+  w.tasks = entities
+    .filter((e) => e.kind === "task")
+    .map((e, i): Task => {
+      const f = e.fields,
+        old = oldTasks.get(e.id);
+      return {
+        myDay: "",
+        order: i,
+        ...old,
+        createdAt: String(
+          e.raw?.createdDateTime || old?.createdAt || new Date().toISOString(),
+        ),
+        attachments: entities
+          .filter((x) => x.kind === "attachment" && x.parent === e.id)
+          .map((x) => ({
+            id: x.id,
+            dataUrl: String(
+              x.raw?.dataUrl ||
+                old?.attachments.find((a) => a.id === x.id)?.dataUrl ||
+                "",
+            ),
+            name: String(x.fields.name),
+            size: Number(x.fields.size),
+            contentType: String(x.fields.contentType),
+            contentHash: String(x.fields.contentHash),
+            lastModifiedAt: x.raw?.lastModifiedDateTime as string | undefined,
+            remote: !!x.raw,
+          })),
+        id: e.id,
+        listId: e.parent,
+        title: String(f.title),
+        status: f.status as Task["status"],
+        importance: f.importance as Task["importance"],
+        start: reminder(f.startDateTime),
+        recurrence: f.recurrence as Task["recurrence"],
+        lastModifiedAt: e.raw?.lastModifiedDateTime as string | undefined,
+        bodyLastModifiedAt: e.raw?.bodyLastModifiedDateTime as
+          string | undefined,
+        hasAttachments: e.raw?.hasAttachments as boolean | undefined,
+        completed: f.status === "completed",
+        completedAt: (f.completedDateTime as any)?.dateTime || "",
+        important: f.importance === "high",
+        note: sanitizeNote((f.body as any)?.content || ""),
+        stepNotes: Object.fromEntries(
+          Object.entries(f)
+            .filter(
+              ([key, value]) =>
+                key.startsWith(stepNotePrefix) &&
+                typeof value === "string" &&
+                value,
+            )
+            .map(([key, value]) => [
+              key.slice(stepNotePrefix.length),
+              String(value),
+            ]),
+        ),
+        due: day(f.dueDateTime),
+        reminder: f.isReminderOn ? reminder(f.reminderDateTime) : "",
+        repeatEvery: undefined,
+        repeatUnit: undefined,
+        ...repeat(f.recurrence),
+        categories: f.categories as string[],
+        sources: entities
+          .filter((x) => x.kind === "resource" && x.parent === e.id)
+          .map((x) => ({
+            id: x.id,
+            applicationName: String(x.fields.applicationName || ""),
+            displayName: String(x.fields.displayName || ""),
+            externalId: String(x.fields.externalId || ""),
+            webUrl: String(x.fields.webUrl || ""),
+          })),
+        extensions: entities
+          .filter((x) => x.kind === "extension" && x.parent === e.id)
+          .map((x) => {
+            const { extensionName, ...data } = x.fields;
+            return { id: x.id, extensionName: String(extensionName), data };
+          }),
+        singleValueProperties: (f.singleValueExtendedProperties ||
+          []) as Task["singleValueProperties"],
+        steps: entities
+          .filter((s) => s.kind === "step" && s.parent === e.id)
+          .map((s) => ({
+            id: s.id,
+            title: String(s.fields.displayName),
+            completed: !!s.fields.isChecked,
+            createdAt: (s.fields.createdDateTime || undefined) as
+              string | undefined,
+            checkedAt: (s.fields.checkedDateTime || undefined) as
+              string | undefined,
+          })),
+      };
+    });
 }
 type DetailStamp = { checked: number; signature: string };
 type TaskCursor = NonNullable<SyncState["delta"]>[string] & {
@@ -858,8 +851,9 @@ export function graphRemote(
   w: Workspace,
   propertyIds: string[] = [],
   user?: string,
-  incremental = false,
+  incremental = true,
   progress?: (text: string) => void,
+  localRows?: Entity[],
 ): Remote {
   const etags = new Map<string, string>();
   const deferredBodies = new Map<
@@ -928,6 +922,12 @@ export function graphRemote(
         const binding = state.bindings[entity.id];
         if (!binding)
           throw new SyncConflict("任务映射尚未保存，步骤备注已保留。");
+        if (
+          state.unconfirmed?.some(
+            (p) => p.kind === "step" && p.parent === entity.id,
+          )
+        )
+          continue;
         const ids = new Map(
           [...nativeIds()].map(([local, native]) => [native, local]),
         );
@@ -1006,31 +1006,61 @@ export function graphRemote(
     },
     async read(state) {
       activeState = state;
+      const savedDelta = state.delta;
+      if (!incremental) delete state.delta; // Only the staged snapshot is rebuilt.
+      const now = Date.now();
+      // Audit a bounded slice for child edits that may not advance the task cursor.
+      const audit = new Set<string>();
+      if (
+        incremental &&
+        (!state.detailCheck ||
+          now - state.detailCheck >= 60_000 ||
+          now < state.detailCheck)
+      ) {
+        const stamps = Object.entries(state.delta ?? {}).flatMap(
+          ([path, cursor]) =>
+            Object.entries((cursor as TaskCursor).details ?? {}).map(
+              ([id, stamp]) => ({
+                path: path + "/" + segment(id),
+                checked: stamp.checked,
+              }),
+            ),
+        );
+        for (const row of stamps
+          .filter((r) => now - r.checked >= 30 * 60_000)
+          .sort((a, b) => a.checked - b.checked)
+          .slice(0, Math.min(16, Math.ceil(stamps.length / 30))))
+          audit.add(row.path);
+        if (audit.size) state.detailCheck = now;
+      }
       const bindingIds = new Map(
         Object.entries(state.bindings).map(([id, b]) => [b.remote, id]),
       );
       const local = new Map(
-        (incremental ? workspaceEntities(w, state, user) : []).map((e) => [
-          e.id,
-          e,
-        ]),
+        (incremental
+          ? (localRows ?? workspaceEntities(w, state, user))
+          : []
+        ).map((e) => [e.id, e]),
       );
       const families = new Map<string, Entity[]>();
-      const dirty = new Set<string>();
+      // Rebuild the change sets from the persisted baseline, independent of
+      // remote cursors. A child edit or removal invalidates its task family.
+      const modified = new Set<string>();
+      const removed = new Set<string>();
       for (const e of local.values()) {
-        if (e.kind === "list") continue;
-        const task = e.kind === "task" ? e.id : e.parent;
+        const owner = e.kind === "task" || e.kind === "list" ? e.id : e.parent;
         const b = state.bindings[e.id];
-        // Never authorize a write (including a child removal) from cache.
         if (
           !b?.raw ||
           b.kind !== e.kind ||
           b.parent !== e.parent ||
           !isDeepStrictEqual(e.fields, b.base)
         ) {
-          dirty.add(task);
+          modified.add(owner);
           continue;
         }
+        if (e.kind === "list") continue;
+        const task = owner;
         const group = families.get(task) || [];
         group.push({
           id: b.remote,
@@ -1042,7 +1072,8 @@ export function graphRemote(
         families.set(task, group);
       }
       for (const [id, b] of Object.entries(state.bindings)) {
-        if (!local.has(id)) dirty.add(b.kind === "task" ? id : b.parent);
+        if (!local.has(id))
+          removed.add(b.kind === "task" || b.kind === "list" ? id : b.parent);
       }
       for (const [id, binding] of Object.entries(state.bindings))
         if (binding.kind === "step")
@@ -1051,11 +1082,50 @@ export function graphRemote(
             decodeURIComponent(binding.remote.split("/").at(-1)!),
           );
       const entities: Entity[] = [];
-      // Refresh list membership authoritatively: a cached list delta can retain
-      // an inaccessible/deleted list and abort every subsequent synchronization.
-      // Task deltas remain incremental within the currently returned lists.
+      for (const pending of [
+        ...(state.unconfirmed ?? []),
+        ...(state.pending ? [state.pending] : []),
+      ])
+        if (pending.parent) modified.add(pending.parent);
+      const dirty = (id: string) => modified.has(id) || removed.has(id);
       progress?.("正在读取微软清单…");
-      const lists = await client.collection(root);
+      const listCursor = state.delta?.[root];
+      let lists: any[];
+      try {
+        lists = await client.delta(root, state);
+      } catch (error) {
+        if (!(
+          error instanceof GraphError &&
+          [400, 403, 404, 405, 501].includes(error.status)
+        ))
+          throw error;
+        // Accounts without list delta support can still use per-list task cursors.
+        lists = await client.collection(root);
+        if (state.delta) delete state.delta[root];
+      }
+      const listIds = new Set(lists.map((l) => root + "/" + segment(l.id)));
+      const missingLists = Object.values(state.bindings).filter(
+        (b) => b.kind === "list" && !listIds.has(b.remote),
+      );
+      if (missingLists.length) {
+        // Never cascade deletes from a stale/incomplete list cursor alone.
+        const fresh = await client.collection(root);
+        const confirmed = new Set(fresh.map((l) => root + "/" + segment(l.id)));
+        if (missingLists.some((b) => confirmed.has(b.remote))) {
+          lists = fresh;
+          if (state.delta) delete state.delta[root];
+        }
+      }
+      const activePaths = new Set<string>();
+      const taskIds = new Map<string, string[]>();
+      for (const binding of Object.values(state.bindings)) {
+        if (binding.kind !== "task") continue;
+        const at = binding.remote.lastIndexOf("/");
+        const path = binding.remote.slice(0, at);
+        const ids = taskIds.get(path) ?? [];
+        ids.push(decodeURIComponent(binding.remote.slice(at + 1)));
+        taskIds.set(path, ids);
+      }
       for (const [index, l] of lists.entries()) {
         const label = "清单 " + (index + 1) + "/" + lists.length;
         progress?.(label + " · 正在读取任务…");
@@ -1070,197 +1140,234 @@ export function graphRemote(
             parent: "",
             base: { displayName: w.lists.find((l) => l.id === "inbox")!.name },
           };
-        await client.openExtensions(listPath, l);
-        await client.extendedProperties(listPath, l, propertyIds);
-        entities.push({
-          id: listPath,
-          kind: "list",
-          parent: "",
-          raw: l,
-          fields: { displayName: l.displayName },
-        });
+        const start = entities.length;
         const taskPath = listPath + "/tasks";
-        const cursor: TaskCursor | undefined = state.delta?.[taskPath];
-        // A just-created task can have a binding but not yet be present in
-        // the old delta snapshot. Rebuild membership before inferring deletes.
-        const absent = Object.values(state.bindings)
-          .filter(
-            (b) => b.kind === "task" && b.remote.startsWith(taskPath + "/"),
-          )
-          .map((b) => decodeURIComponent(b.remote.slice(taskPath.length + 1)))
-          .filter((id) => !Object.hasOwn(cursor?.items ?? {}, id));
-        const previous = absent.length ? undefined : cursor;
-        const source: SyncState =
-          cursor && !previous ? { bindings: state.bindings, delta: {} } : state;
-        const tasks = await client.delta(taskPath, source);
-        const next = source.delta![taskPath] as TaskCursor;
-        if (
-          incremental &&
-          absent.some((id) => !Object.hasOwn(next.items, id))
-        ) {
-          throw new SyncConflict(
-            "微软尚未返回已绑定的任务，请手动拉取并核对，暂不自动删除。",
+        try {
+          const localList = bindingIds.get(listPath);
+          if (
+            !localList ||
+            dirty(localList) ||
+            listCursor?.items[l.id] !== l ||
+            !state.bindings[localList]?.raw ||
+            state.bindings[localList]?.base.displayName !== l.displayName
+          ) {
+            await client.openExtensions(listPath, l);
+            await client.extendedProperties(listPath, l, propertyIds);
+          }
+          entities.push({
+            id: listPath,
+            kind: "list",
+            parent: "",
+            raw: l,
+            fields: { displayName: l.displayName },
+          });
+          activePaths.add(taskPath);
+          const cursor: TaskCursor | undefined = state.delta?.[taskPath];
+          // A just-created task can have a binding but not yet be present in
+          // the old delta snapshot. Rebuild membership before inferring deletes.
+          const absent = (taskIds.get(taskPath) ?? []).filter(
+            (id) => !Object.hasOwn(savedDelta?.[taskPath]?.items ?? {}, id),
           );
-        }
-        const details: Record<string, DetailStamp> = Object.create(null);
-        const batchSize = 4;
-        const report = (count: number) =>
-          progress?.(label + " · 任务 " + count + "/" + tasks.length);
-        report(0);
-        for (let offset = 0; offset < tasks.length; offset += batchSize) {
-          const groups = await Promise.all(
-            tasks.slice(offset, offset + batchSize).map(async (t) => {
-              const path = listPath + "/tasks/" + segment(t.id);
-              const stamp = previous?.details?.[t.id];
-              const localId = bindingIds.get(path);
-              const cached =
-                localId && !dirty.has(localId) && families.get(localId);
-              // delta replaces every reported item (including identical
-              // sparse updates), retaining references only for untouched IDs.
-              // Periodically refresh children that may not bump a task delta.
-              if (
-                incremental &&
-                cached &&
-                stamp &&
-                previous?.items[t.id] === t &&
-                stamp.checked <= Date.now() &&
-                Date.now() - stamp.checked < 30 * 60_000 &&
-                detailSignature(cached, propertyIds) === stamp.signature
-              ) {
-                details[t.id] = stamp;
-                initialTasks.set(
-                  path,
-                  cached.find((e) => e.kind === "task")!.fields,
-                );
-                return cached;
-              }
-              await client.openExtensions(
-                path,
-                t,
-                Object.values(state.bindings)
-                  .filter(
-                    (b) =>
-                      b.kind === "extension" &&
-                      b.remote.startsWith(path + "/extensions/"),
-                  )
-                  .map((b) => decodeURIComponent(b.remote.split("/").at(-1)!)),
-              );
-              await client.extendedProperties(path, t, propertyIds);
-              t.attachments =
-                t.hasAttachments === false
-                  ? []
-                  : await client.collection(path + "/attachments");
-              const fileEntities: Entity[] = [];
-              for (const attachment of t.attachments) {
-                const filePath =
-                  path + "/attachments/" + segment(attachment.id);
-                if (user) {
-                  const binding = Object.entries(state.bindings).find(
-                    ([, b]) => b.remote === filePath,
+          let previous = cursor;
+          let tasks = await client.delta(taskPath, state);
+          let next = state.delta![taskPath] as TaskCursor;
+          const incomplete = () =>
+            absent.some((id) => !Object.hasOwn(next.items, id));
+          if (cursor && incomplete()) {
+            // A normal delta usually already contains our previous POST.
+            // Rebuild only this folder if that newly bound ID is still missing.
+            delete state.delta![taskPath];
+            previous = undefined;
+            tasks = await client.delta(taskPath, state);
+            next = state.delta![taskPath] as TaskCursor;
+          }
+          if ((incremental || !!savedDelta?.[taskPath]) && incomplete())
+            throw new SyncConflict(
+              "微软尚未返回已绑定的任务，请稍后重试，暂不自动删除。",
+            );
+          const details: Record<string, DetailStamp> = Object.create(null);
+          const batchSize = 4;
+          let reads = 0;
+          const report = (count: number) =>
+            progress?.(
+              label +
+                " · 已核对 " +
+                count +
+                "/" +
+                tasks.length +
+                " · 读取详情 " +
+                reads,
+            );
+          report(0);
+          for (let offset = 0; offset < tasks.length; offset += batchSize) {
+            const groups = await Promise.all(
+              tasks.slice(offset, offset + batchSize).map(async (t) => {
+                const path = listPath + "/tasks/" + segment(t.id);
+                const stamp = previous?.details?.[t.id];
+                const localId = bindingIds.get(path);
+                const cached =
+                  localId && !dirty(localId) && families.get(localId);
+                // delta replaces every reported item (including identical
+                // sparse updates), retaining references only for untouched IDs.
+                // Periodically refresh children that may not bump a task delta.
+                if (
+                  incremental &&
+                  cached &&
+                  stamp &&
+                  previous?.items[t.id] === t &&
+                  stamp.checked <= Date.now() &&
+                  !audit.has(path) &&
+                  detailSignature(cached, propertyIds) === stamp.signature
+                ) {
+                  details[t.id] = stamp;
+                  initialTasks.set(
+                    path,
+                    cached.find((e) => e.kind === "task")!.fields,
                   );
-                  fileEntities.push(
-                    await importGraphFile(
-                      filePath,
-                      attachment,
-                      (p) => client.request(p),
-                      binding?.[0],
-                    ),
-                  );
-                  continue;
+                  return cached;
                 }
-                const detail = await client.request(
-                  path + "/attachments/" + segment(attachment.id),
-                );
-                const { contentBytes: _content, ...metadata } = detail;
-                Object.assign(attachment, metadata);
-              }
-              t.linkedResources = await client.collection(
-                path + "/linkedResources",
-              );
-              let steps: any[];
-              if (Array.isArray(t.checklistItems)) {
-                steps = [...t.checklistItems];
-                if (t["checklistItems@odata.nextLink"])
-                  steps.push(
-                    ...(await client.collection(
-                      t["checklistItems@odata.nextLink"],
-                    )),
-                  );
-              } else steps = await client.collection(path + "/checklistItems");
-              const stepIds = new Map<string, string>();
-              for (const step of steps) {
-                const remote = path + "/checklistItems/" + segment(step.id);
-                const existing = Object.entries(state.bindings).find(
-                  ([, binding]) => binding.remote === remote,
-                );
-                stepIds.set(step.id, existing?.[0] || randomUUID());
-              }
-              const incomingFields = cloudFields(t, stepIds);
-              initialTasks.set(path, incomingFields);
-              const group: Entity[] = [
-                ...fileEntities,
-                ...t.linkedResources.map((r: any): Entity => ({
-                  id: path + "/linkedResources/" + segment(r.id),
-                  kind: "resource",
-                  parent: path,
-                  raw: r,
-                  fields: {
-                    applicationName: r.applicationName || "",
-                    displayName: r.displayName || "",
-                    externalId: r.externalId || "",
-                    webUrl: r.webUrl || "",
-                  },
-                })),
-                ...(t.extensions || []).map((x: any): Entity => {
-                  const { id, extensionName, ...rest } = x;
-                  const data = Object.fromEntries(
-                    Object.entries(rest).filter(
-                      ([k]) => !k.startsWith("@") && !k.includes("@odata."),
+                reads++;
+                await client.openExtensions(
+                  path,
+                  t,
+                  Object.values(state.bindings)
+                    .filter(
+                      (b) =>
+                        b.kind === "extension" &&
+                        b.remote.startsWith(path + "/extensions/"),
+                    )
+                    .map((b) =>
+                      decodeURIComponent(b.remote.split("/").at(-1)!),
                     ),
+                );
+                await client.extendedProperties(path, t, propertyIds);
+                t.attachments =
+                  t.hasAttachments === false
+                    ? []
+                    : await client.collection(path + "/attachments");
+                const fileEntities: Entity[] = [];
+                for (const attachment of t.attachments) {
+                  const filePath =
+                    path + "/attachments/" + segment(attachment.id);
+                  if (user) {
+                    fileEntities.push(
+                      await importGraphFile(
+                        filePath,
+                        attachment,
+                        (p) => client.request(p),
+                        bindingIds.get(filePath),
+                      ),
+                    );
+                    continue;
+                  }
+                  const detail = await client.request(
+                    path + "/attachments/" + segment(attachment.id),
                   );
-                  return {
-                    id: path + "/extensions/" + segment(id),
-                    kind: "extension",
+                  const { contentBytes: _content, ...metadata } = detail;
+                  Object.assign(attachment, metadata);
+                }
+                t.linkedResources = await client.collection(
+                  path + "/linkedResources",
+                );
+                let steps: any[];
+                if (Array.isArray(t.checklistItems)) {
+                  steps = [...t.checklistItems];
+                  if (t["checklistItems@odata.nextLink"])
+                    steps.push(
+                      ...(await client.collection(
+                        t["checklistItems@odata.nextLink"],
+                      )),
+                    );
+                } else
+                  steps = await client.collection(path + "/checklistItems");
+                const stepIds = new Map<string, string>();
+                for (const step of steps) {
+                  const remote = path + "/checklistItems/" + segment(step.id);
+                  stepIds.set(step.id, bindingIds.get(remote) || randomUUID());
+                }
+                const incomingFields = cloudFields(t, stepIds);
+                initialTasks.set(path, incomingFields);
+                const group: Entity[] = [
+                  ...fileEntities,
+                  ...t.linkedResources.map((r: any): Entity => ({
+                    id: path + "/linkedResources/" + segment(r.id),
+                    kind: "resource",
                     parent: path,
-                    raw: x,
-                    fields: { extensionName: extensionName || id, ...data },
-                  };
-                }),
-                {
-                  id: path,
-                  kind: "task",
-                  parent: listPath,
-                  raw: t,
-                  fields: incomingFields,
-                },
-              ];
-              for (const step of steps)
-                group.push({
-                  id: path + "/checklistItems/" + segment(step.id),
-                  localId: stepIds.get(step.id),
-                  kind: "step",
-                  parent: path,
-                  raw: step,
-                  fields: {
-                    displayName: step.displayName,
-                    isChecked: !!step.isChecked,
-                    createdDateTime: step.createdDateTime || null,
-                    checkedDateTime: step.checkedDateTime || null,
+                    raw: r,
+                    fields: {
+                      applicationName: r.applicationName || "",
+                      displayName: r.displayName || "",
+                      externalId: r.externalId || "",
+                      webUrl: r.webUrl || "",
+                    },
+                  })),
+                  ...(t.extensions || []).map((x: any): Entity => {
+                    const { id, extensionName, ...rest } = x;
+                    const data = Object.fromEntries(
+                      Object.entries(rest).filter(
+                        ([k]) => !k.startsWith("@") && !k.includes("@odata."),
+                      ),
+                    );
+                    return {
+                      id: path + "/extensions/" + segment(id),
+                      kind: "extension",
+                      parent: path,
+                      raw: x,
+                      fields: { extensionName: extensionName || id, ...data },
+                    };
+                  }),
+                  {
+                    id: path,
+                    kind: "task",
+                    parent: listPath,
+                    raw: t,
+                    fields: incomingFields,
                   },
-                });
-              details[t.id] = {
-                checked: Date.now(),
-                signature: detailSignature(group, propertyIds),
-              };
-              return group;
-            }),
-          );
-          entities.push(...groups.flat());
-          report(offset + groups.length);
+                ];
+                for (const step of steps)
+                  group.push({
+                    id: path + "/checklistItems/" + segment(step.id),
+                    localId: stepIds.get(step.id),
+                    kind: "step",
+                    parent: path,
+                    raw: step,
+                    fields: {
+                      displayName: step.displayName,
+                      isChecked: !!step.isChecked,
+                      createdDateTime: step.createdDateTime || null,
+                      checkedDateTime: step.checkedDateTime || null,
+                    },
+                  });
+                details[t.id] = {
+                  checked: Date.now(),
+                  signature: detailSignature(group, propertyIds),
+                };
+                return group;
+              }),
+            );
+            entities.push(...groups.flat());
+            report(offset + groups.length);
+          }
+          next.details = details;
+          state.delta![taskPath] = next;
+        } catch (error) {
+          if (!(error instanceof GraphError && error.status === 404))
+            throw error;
+          // A stale list cursor can outlive a deleted folder. A 404 for one
+          // child must never be interpreted as deletion of the entire list.
+          const live = await client.collection(root);
+          if (
+            !live.some((row) => row.wellknownListName === "defaultList") ||
+            live.some((row) => row.id === l.id)
+          )
+            throw error;
+          entities.length = start;
+          activePaths.delete(taskPath);
+          if (state.delta) delete state.delta[root];
         }
-        next.details = details;
-        state.delta![taskPath] = next;
       }
+      for (const path of Object.keys(state.delta ?? {}))
+        if (path !== root && !activePaths.has(path)) delete state.delta![path];
       for (const e of entities)
         if (e.raw?.["@odata.etag"])
           etags.set(e.id, String(e.raw["@odata.etag"]));
@@ -1356,8 +1463,7 @@ export function prepareTaskMoves(workspace: Workspace, state: SyncState) {
       target = workspace.lists.find((l) => l.id === t.listId);
     if (
       !target ||
-      source?.owner ||
-      target.owner ||
+      source?.wellknownListName === "flaggedEmails" ||
       target.wellknownListName === "flaggedEmails"
     )
       throw new SyncConflict("此清单不支持跨清单迁移。");
@@ -1386,9 +1492,11 @@ export async function syncMicrosoft(
   validateLocal: () => void,
   choices: Resolution = {},
   organizationToken?: string,
-  automatic = false,
+  full = false,
   progress?: (text: string) => void,
 ) {
+  if (full && mode !== "pull")
+    throw new SyncConflict("完整重新同步仅允许拉取。");
   if (!user.startsWith("microsoft:"))
     throw new SyncConflict("永久离线数据不能同步到微软。");
   if (mode === "upload" && (!state.bindings.inbox || !state.lastSync))
@@ -1399,45 +1507,59 @@ export async function syncMicrosoft(
   const inbox = state.bindings.inbox?.remote;
 
   let pendingGroups = 0;
-  progress?.("正在读取分组和我的一天…");
-  const organization = organizationToken
-    ? await readMicrosoftOrganization(organizationToken, request).catch(
-        () => undefined,
+  const due = (at?: number) =>
+    full || !at || Date.now() < at || Date.now() - at >= 10 * 60_000;
+  const layoutSignature = () =>
+    createHash("sha256")
+      .update(
+        JSON.stringify([
+          workspace.groups,
+          workspace.lists.map((l) => [l.id, l.groupId, l.order]),
+        ]),
       )
-    : undefined;
-  if (organization && state.groupCreate)
-    recoverGroupCreate(workspace, state, organization);
-  if (organization)
-    applyMicrosoftOrganization(
-      workspace,
-      state,
-      organization,
-      original,
-      choices,
-      true,
-    );
-  const day =
-    organizationToken && organization
-      ? await planMicrosoftDay(
-          workspace,
-          state,
-          organizationToken,
-          choices,
-          request,
+      .digest("hex");
+  const checkLayout =
+    due(state.layoutCheck?.at) ||
+    !!state.groupCreate ||
+    (mode === "upload" && !!state.layoutCheck?.pending) ||
+    state.layoutCheck?.signature !== layoutSignature() ||
+    !!Object.keys(choices).length;
+  const checkDays = due(state.dayCheck);
+  if (checkLayout || checkDays) progress?.("正在核对分组和我的一天…");
+  const organization =
+    organizationToken && checkLayout
+      ? await readMicrosoftOrganization(organizationToken, request).catch(
+          () => undefined,
         )
       : undefined;
+  const groupsPaused = missingGroupBaseline(workspace, state);
+  if (organization && !groupsPaused && state.groupCreate)
+    recoverGroupCreate(workspace, state, organization);
+  if (organization && !groupsPaused)
+    applyMicrosoftOrganization(workspace, state, organization, choices, true);
+  const day = organizationToken
+    ? await planMicrosoftDay(
+        workspace,
+        state,
+        organizationToken,
+        choices,
+        request,
+        !checkDays,
+      )
+    : undefined;
   const beforeMove = new Map(workspace.tasks.map((t) => [t.id, t]));
 
   if (mode === "upload") prepareTaskMoves(workspace, state);
+  const local = workspaceEntities(workspace, state, user);
   const remote = graphRemote(
     new GraphClient(token, request),
     workspace,
     [],
     user,
-    automatic,
+    !full && !!state.lastSync && !!inbox,
     progress,
+    local,
   );
-  const local = workspaceEntities(workspace, state, user);
   const readGraph = remote.read;
   remote.read = async (sync) => {
     const incoming = await readGraph(sync);
@@ -1466,14 +1588,20 @@ export async function syncMicrosoft(
           "移动前的任务已在微软修改或删除，请先核对两端内容。",
         );
       if (!!left === !!right) continue;
+      if (b.kind === "list" && groupsPaused)
+        throw new SyncConflict(
+          "缺少分组同步记录，无法安全确认清单删除，已暂停同步。",
+        );
       const survivor = (left || right)!;
-      if (b.kind === "task" && day) {
+      if (b.kind === "task" && !day && !left && state.myDay?.[id])
+        throw new SyncConflict("无法核对“我的一天”，已暂停删除。");
+      if (b.kind === "task" && (day || left)) {
         const prior = state.myDay?.[id],
           task = beforeMove.get(id);
         const value =
           left && task
             ? { day: task.myDay, postponed: task.myDayPostponed || "" }
-            : day.items.get(b.remote);
+            : day?.items.get(b.remote);
         if (right && prior && !value)
           throw new SyncConflict(
             "无法确认微软端的“我的一天”状态，已暂停删除。",
@@ -1498,6 +1626,13 @@ export async function syncMicrosoft(
             "跨列表移动时原任务已被修改或删除，请先核对两端内容。",
           );
       }
+      if (
+        b.kind === "list" &&
+        !organization &&
+        state.organization?.folders.some((f) => f.id === id) &&
+        !left
+      )
+        throw new SyncConflict("无法核对清单分组，已暂停删除。");
       if (b.kind === "list" && organization) {
         const previous = state.organization?.folders.find((l) => l.id === id);
         const folder = organization.folders.find(
@@ -1536,12 +1671,11 @@ export async function syncMicrosoft(
       if (!entities.some((e) => e.kind === "list" && e.id === "inbox"))
         throw new SyncConflict("默认清单不能删除。");
       applyEntities(workspace, entities);
-      if (organization && final)
+      if (organization && !groupsPaused && final)
         pendingGroups = applyMicrosoftOrganization(
           workspace,
           next,
           organization,
-          original,
           choices,
         ).pending;
       await checkpoint();
@@ -1585,11 +1719,26 @@ export async function syncMicrosoft(
     groupWrites = outcome.writes;
     pendingGroups = outcome.pending;
   }
+  if (checkLayout && organizationToken)
+    state.layoutCheck = {
+      at: Date.now(),
+      signature: layoutSignature(),
+      available: !!organization,
+      pending: pendingGroups,
+    };
+  if (day && checkDays) state.dayCheck = Date.now();
+  if (organizationToken && (checkLayout || checkDays)) await checkpoint();
   return {
     writes: result.writes + days.writes + groupWrites,
-    organizationAvailable: !!organization && !!day,
+    reviews: result.reviews,
+    groupsPaused,
+    organizationAvailable:
+      !!organizationToken && !!state.layoutCheck?.available,
+    dayAvailable: !!day,
+    layoutChecked: !!organization,
+    daysChecked: checkDays && !!day,
     pendingDay: days.pending,
     lastSync: result.state.lastSync,
-    pendingGroups,
+    pendingGroups: state.layoutCheck?.pending ?? pendingGroups,
   };
 }

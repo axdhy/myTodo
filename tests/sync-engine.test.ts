@@ -407,14 +407,116 @@ test("partial PATCH failure is retryable without repeating successful writes", a
   await f.run();
   assert.deepEqual(f.calls, ["PATCH:displayName", "PATCH:title"]);
 });
-test("lost create response blocks automatic retries to avoid duplicates", async () => {
+test("unknown list creation holds descendants across restart until explicit retry", async () => {
   const f = fixture();
+  const create = f.remote.create;
   f.remote.create = async () => {
     throw new Error("Connection lost");
   };
-  await assert.rejects(f.run());
+  await assert.rejects(f.run(), /Connection lost/);
   assert.ok(f.state.pending);
-  await assert.rejects(f.run(), /避免重复创建/);
+  f.remote.create = create;
+  const { reviews } = await f.run("pull");
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0]!.candidates.length, 0);
+  await f.run();
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.local.length, 3);
+  await f.run("upload", { [reviews[0]!.retryKey]: "local" });
+  await f.run();
+  assert.deepEqual(f.calls, ["POST", "POST", "POST"]);
+  assert.equal(f.state.unconfirmed, undefined);
+});
+
+async function lostTask() {
+  const f = fixture();
+  await f.run();
+  f.calls.length = 0;
+  f.local.push(
+    { id: "new", kind: "task", parent: "inbox", fields: { title: "Draft" } },
+    {
+      id: "child",
+      kind: "step",
+      parent: "new",
+      fields: { displayName: "Child" },
+    },
+  );
+  const create = f.remote.create;
+  f.remote.create = async (e, parent) => {
+    await create(e, parent);
+    throw Error("Reply lost");
+  };
+  await assert.rejects(f.run(), /Reply lost/);
+  f.remote.create = create;
+  return f;
+}
+
+test("lost response permits unrelated edits and creates; linking preserves edits and children", async () => {
+  const f = await lostTask();
+  f.local.find((e) => e.id === "t1")!.fields.title = "Edited";
+  f.local.find((e) => e.id === "new")!.fields.title = "Revised draft";
+  f.local.push({
+    id: "other",
+    kind: "task",
+    parent: "inbox",
+    fields: { title: "Other" },
+  });
+  const { reviews } = await f.run();
+  assert.equal(reviews[0]!.candidates.length, 1);
+  assert.deepEqual(f.calls, ["POST", "PATCH:title", "POST"]);
+  assert.equal(f.local.length, 6);
+  assert.equal(f.state.bindings.new, undefined);
+  const key = reviews[0]!.candidates[0]!.key;
+  await f.run("upload", { [key]: "remote" });
+  await f.run();
+  assert.deepEqual(f.calls, [
+    "POST",
+    "PATCH:title",
+    "POST",
+    "PATCH:title",
+    "POST",
+  ]);
+  assert.equal(
+    f.cloud.get(f.state.bindings.new!.remote)!.fields.title,
+    "Revised draft",
+  );
+  assert.equal(f.cloud.size, 6);
+  assert.equal(f.state.unconfirmed, undefined);
+});
+
+test("new or changed candidates invalidate stale retry and link decisions", async () => {
+  const f = await lostTask();
+  const old = (await f.run("pull")).reviews[0]!;
+  f.cloud.set("similar", { ...f.cloud.get("cloud-4")!, id: "similar" });
+  const preview = await f.run("upload", { [old.retryKey]: "local" });
+  assert.equal(preview.reviews[0]!.candidates.length, 2);
+  f.cloud.get("cloud-4")!.fields.title = "New";
+  await f.run("upload", { [preview.reviews[0]!.candidates[0]!.key]: "remote" });
+  assert.equal(f.state.bindings.new, undefined);
+  assert.deepEqual(f.calls, ["POST"]);
+});
+test("discarded draft never deletes an unconfirmed cloud copy", async () => {
+  const f = await lostTask();
+  f.local = f.local.filter((e) => !["new", "child"].includes(e.id));
+  const { reviews } = await f.run();
+  assert.deepEqual(reviews, []);
+  assert.equal(f.local.length, 4);
+  assert.deepEqual(f.calls, ["POST"]);
+});
+test("shared list owner rename flows down without granting local rename rights", async () => {
+  for (const mode of ["pull", "upload"] as const) {
+    const f = await listFixture();
+    const list = f.cloud.get(f.state.bindings.work!.remote)!;
+    list.raw = { isOwner: false, isShared: true, wellknownListName: "none" };
+    list.fields.displayName = "Renamed by owner";
+    await f.run(mode);
+    const local = f.local.find((e) => e.id === "work")!;
+    assert.equal(local.fields.displayName, "Renamed by owner");
+    assert.deepEqual(f.calls, []);
+    local.fields.displayName = "Unauthorized";
+    await assert.rejects(f.run(), /他人拥有/);
+    assert.deepEqual(f.calls, []);
+  }
 });
 test("explicit rejected create clears pending and can be retried", async () => {
   const f = fixture();
@@ -497,4 +599,60 @@ test("read-only imports commit once instead of rewriting the workspace per objec
   assert.equal(checkpoints, 1);
   assert.equal(result.entities.length, 51);
   assert.equal(result.writes, 0);
+});
+
+test("two lost responses remain independent and cannot share a remote binding", async () => {
+  const f = await lostTask();
+  const create = f.remote.create;
+  f.local.push({
+    id: "second",
+    kind: "task",
+    parent: "inbox",
+    fields: { title: "Draft" },
+  });
+  f.remote.create = async (e, parent) => {
+    await create(e, parent);
+    throw Error("Second reply lost");
+  };
+  await assert.rejects(f.run(), /Second reply lost/);
+  f.remote.create = create;
+  const { reviews } = await f.run("pull");
+  assert.equal(reviews.length, 2);
+  const decision = reviews[1]!.candidates.find(
+    (c) => c.reference === "cloud-5",
+  )!;
+  const next = await f.run("upload", { [decision.key]: "remote" });
+  assert.equal(f.state.bindings.second!.remote, "cloud-5");
+  assert.equal(next.reviews.length, 1);
+  const refreshed = await f.run("pull");
+  assert.equal(refreshed.reviews[0]!.candidates.length, 1);
+  const first = refreshed.reviews[0]!.candidates[0]!;
+  await f.run("upload", { [first.key]: "remote" });
+  assert.equal(f.state.bindings.new!.remote, "cloud-4");
+  assert.equal(f.state.unconfirmed, undefined);
+  assert.deepEqual(f.calls, ["POST", "POST", "POST"]);
+});
+test("a pending destination keeps the move source safe until reconciliation", async () => {
+  const f = await lostTask();
+  f.local = f.local.filter((e) => e.id !== "t1" && e.id !== "s1");
+  const { reviews } = await f.run();
+  const original = f.state.bindings.t1!.remote;
+  assert.ok(f.cloud.has(original));
+  assert.deepEqual(f.calls, ["POST"]);
+  await f.run("upload", { [reviews[0]!.candidates[0]!.key]: "remote" });
+  assert.equal(f.cloud.has(original), false);
+  assert.deepEqual(f.calls, ["POST", "POST", "DELETE"]);
+});
+test("linking a lost task respects concurrent edits on both sides", async () => {
+  const f = await lostTask();
+  f.local.find((e) => e.id === "new")!.fields.title = "Local";
+  f.cloud.get("cloud-4")!.fields.title = "Cloud";
+  const { reviews } = await f.run("pull");
+  const key = reviews[0]!.candidates[0]!.key;
+  const conflict = await review(f, { [key]: "remote" });
+  assert.equal(conflict.local, "Local");
+  assert.equal(conflict.remote, "Cloud");
+  await f.run("upload", { [key]: "remote", [conflict.key]: "remote" });
+  assert.equal(f.local.find((e) => e.id === "new")!.fields.title, "Cloud");
+  assert.deepEqual(f.calls, ["POST", "POST"]);
 });

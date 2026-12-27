@@ -51,6 +51,8 @@ async function switchAccount() {
 }
 const {
   importHistory,
+  reviews,
+  needsReview,
   busy,
   locked,
   sync,
@@ -78,6 +80,32 @@ const {
   save,
   load,
 } = useWorkspace(props.account);
+const reviewing = ref(false);
+const createKinds = {
+  list: "清单",
+  task: "任务",
+  step: "步骤",
+  attachment: "附件",
+  resource: "来源链接",
+  extension: "扩展属性",
+};
+async function reviewCreates() {
+  await sync("pull");
+  reviewing.value = !!reviews.value.length && !conflict.value;
+}
+function decideCreate(key: string, action: "local" | "remote") {
+  if (
+    busy.value ||
+    !confirm(
+      action === "local"
+        ? "请先在 Microsoft To Do 核实。若微软已创建该项，重新提交可能产生副本。仍要重试吗？"
+        : "确认这是同一项吗？关联后将双向同步两端的修改。",
+    )
+  )
+    return;
+  reviewing.value = false;
+  void sync("upload", false, { [key]: action });
+}
 const sources = props.account.id === "local" ? savedAccounts() : [];
 const imported = ref("");
 async function importAll(id: string) {
@@ -670,15 +698,12 @@ const destinations = computed(() =>
   w.lists.filter(
     (l) =>
       l.wellknownListName !== "flaggedEmails" &&
-      !l.owner &&
       l.id !== menuTask.value?.listId,
   ),
 );
 function canMoveTask(t: Task) {
   const source = w.lists.find((l) => l.id === t.listId);
-  return (
-    !!source && !source.owner && source.wellknownListName !== "flaggedEmails"
-  );
+  return !!source && source.wellknownListName !== "flaggedEmails";
 }
 async function sendTask(t: Task, event: Event | string, copy: boolean) {
   const target =
@@ -697,7 +722,6 @@ async function sendTask(t: Task, event: Event | string, copy: boolean) {
     await duplicate(t, target);
   } else {
     t.listId = target;
-    t.assignee = "";
     multi.value = multi.value.filter((id) => id !== t.id);
     if (selected.value === t.id) selected.value = "";
     toast.value = "已移至「" + list.name + "」";
@@ -741,7 +765,6 @@ async function copyTask(t: Task, target: string) {
   clone.listId = target;
   if (target === t.listId)
     clone.title = clone.title.slice(0, 1996) + "（副本）";
-  else clone.assignee = "";
   clone.order = Date.now();
   renewStepIds(clone);
   clone.sources = clone.sources?.map((r) => ({
@@ -827,6 +850,10 @@ function printList() {
 }
 function keydown(e: KeyboardEvent) {
   if (locked.value || conflict.value) return;
+  if (reviewing.value) {
+    if (e.key === "Escape") reviewing.value = false;
+    return;
+  }
   if (e.key === "Escape") {
     if (menu.value || context.value) {
       menu.value = "";
@@ -1151,6 +1178,9 @@ onUnmounted(() => {
           <button :disabled="busy" @click="sync('upload')">
             {{ busy ? "正在同步…" : "立即双向同步" }}
           </button>
+          <button v-if="needsReview" :disabled="busy" @click="reviewCreates">
+            核对创建结果
+          </button>
           <details>
             <summary>
               Microsoft To Do · {{ automatic ? "自动" : "手动" }}
@@ -1159,6 +1189,13 @@ onUnmounted(() => {
               {{ automatic ? "关闭" : "开启" }}自动同步
             </button>
             <button :disabled="busy" @click="sync('pull')">仅拉取</button>
+            <button
+              :disabled="busy"
+              @click="sync('pull', true)"
+              title="从微软重新读取全部清单和任务，保留本机待上传修改，不向微软写入"
+            >
+              完整重新同步（仅拉取）
+            </button>
           </details>
           <small v-if="props.account.warning" role="alert">{{
             props.account.warning
@@ -1735,6 +1772,58 @@ onUnmounted(() => {
         <Trash2 :size="16" />删除任务
       </button>
     </AnchoredPopup>
+    <div
+      v-if="reviewing && reviews.length"
+      class="modal-overlay"
+      @click.self="reviewing = false"
+    >
+      <section class="modal" role="dialog" aria-label="核对创建结果">
+        <header>
+          <h2>核对创建结果</h2>
+          <button class="text-button" @click="reviewing = false">
+            稍后处理
+          </button>
+        </header>
+        <p>
+          请打开 Microsoft To Do
+          核对。仅在确定是同一项时关联。暂缓导入的候选项会在核对后恢复同步。
+        </p>
+        <article
+          v-for="review in reviews"
+          :key="review.retryKey"
+          class="create-review"
+        >
+          <strong>{{ createKinds[review.kind] }} · {{ review.title }}</strong>
+          <p v-if="review.kind !== 'list'">所属项目 · {{ review.parent }}</p>
+          <div v-for="candidate in review.candidates" :key="candidate.key">
+            <span>{{ candidate.title }}</span>
+            <small
+              >{{
+                candidate.created
+                  ? new Date(candidate.created).toLocaleString()
+                  : ""
+              }}
+              · {{ candidate.reference }}</small
+            >
+            <button
+              class="text-button"
+              @click="decideCreate(candidate.key, 'remote')"
+            >
+              关联此微软项
+            </button>
+          </div>
+          <p v-if="!review.candidates.length">
+            暂未找到可关联项。微软数据可能延迟，请稍后再核对。
+          </p>
+          <button
+            class="text-button"
+            @click="decideCreate(review.retryKey, 'local')"
+          >
+            已确认微软未创建，重新提交
+          </button>
+        </article>
+      </section>
+    </div>
     <div v-if="conflict" class="modal-overlay">
       <section class="modal" role="dialog" aria-label="同步冲突">
         <h2>{{ conflict.field }} · 请选择保留的版本</h2>
@@ -1860,6 +1949,17 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.create-review {
+  border-top: 1px solid var(--line);
+  padding: 14px 0;
+  overflow-wrap: anywhere;
+}
+.create-review div {
+  display: grid;
+  gap: 5px;
+  padding: 10px 0;
+  justify-items: start;
+}
 .ms-controls {
   display: grid;
   gap: 6px;

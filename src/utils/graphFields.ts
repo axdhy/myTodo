@@ -175,14 +175,6 @@ export function recurrenceSummary(value: any): string {
   if (r.recurrenceTimeZone) result += `（${r.recurrenceTimeZone}）`;
   return result;
 }
-export function safeResourceUrl(value: string) {
-  try {
-    const u = new URL(value);
-    return ["http:", "https:"].includes(u.protocol) ? u.href : undefined;
-  } catch {
-    return undefined;
-  }
-}
 export function displayTime(value?: string) {
   if (!value) return "未记录";
   const date = new Date(

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   base,
   localId,
-  seedMicrosoftOrganization,
+  applyMicrosoftOrganization,
   type MicrosoftOrganization,
 } from "../src/sync/microsoft-groups.js";
 import {
@@ -28,7 +28,7 @@ function fixture() {
     })),
   };
   const w: Pick<Workspace, "lists" | "groups"> = {
-    groups: cloud.groups.map((g) => ({ id: localId(g.Id), name: g.Name })),
+    groups: [],
     lists: cloud.folders.map((f, order) => ({
       id: "l" + order,
       name: f.Id,
@@ -45,7 +45,7 @@ function fixture() {
       base: {},
       remote: "me/todo/lists/" + encodeURIComponent(list.name),
     };
-  seedMicrosoftOrganization(w, state);
+  applyMicrosoftOrganization(w, state, cloud);
   const calls: string[] = [],
     checkpoints: SyncState[] = [];
   const options = { lost: false, ignore: false, onRead: (_n: number) => {} };
@@ -218,4 +218,12 @@ test("unowned list remains pending and remote group rename blocks stale updates"
   };
   await assert.rejects(run(), SyncConflict);
   assert.deepEqual(calls, []);
+});
+
+test("confirmed folder move is not sent twice", async () => {
+  const { w, run, calls } = fixture();
+  w.lists[0]!.groupId = localId("a");
+  assert.equal((await run()).writes, 1);
+  assert.equal((await run()).writes, 0);
+  assert.deepEqual(calls, ["PATCH taskfolders/f%2F1"]);
 });

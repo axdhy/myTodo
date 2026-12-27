@@ -3,7 +3,11 @@ import assert from "node:assert/strict";
 import { importSnapshot } from "../src/sync/offline-import";
 import { record } from "../src/sync/local-record";
 import { defaultSettings, type Task } from "../src/types/todo";
-import { syncMicrosoft } from "../src/sync/microsoft";
+import {
+  GraphClient,
+  syncMicrosoft,
+  workspaceEntities,
+} from "../src/sync/microsoft";
 
 function fixture(id: string) {
   return record(
@@ -90,4 +94,127 @@ test("local workspace cannot enter the Graph sync pipeline", async () => {
       /永久离线/,
     );
   }
+});
+
+test("extra list metadata stays local without blocking task sync", () => {
+  const cloud = fixture("microsoft:one");
+  const rows = () =>
+    workspaceEntities(cloud.workspace, cloud.sync, cloud.account);
+  const before = rows();
+  Object.assign(cloud.workspace.lists[0]!, { displayColor: "blue" });
+  assert.deepEqual(rows(), before);
+});
+
+test("missing group baseline preserves layout while Graph still imports tasks", async (t) => {
+  const { workspace, sync, account } = fixture("microsoft:one");
+  const group = { id: "microsoft-group-one", name: "Keep" };
+  workspace.groups.push(group);
+  Object.assign(workspace.lists[0]!, {
+    groupId: group.id,
+    displayColor: "blue",
+  });
+  let auxiliaryReads = 0;
+  let body = false;
+  const invoke = async (cmd: string) => {
+    if (cmd === "plugin:http|fetch") return 1;
+    if (cmd === "plugin:http|fetch_send") {
+      auxiliaryReads++;
+      body = true;
+      return {
+        rid: 2,
+        status: 200,
+        statusText: "OK",
+        headers: [],
+        url: "https://substrate.office.com/",
+      };
+    }
+    if (cmd === "plugin:http|fetch_read_body") {
+      if (!body) return [1];
+      body = false;
+      return [...new TextEncoder().encode(JSON.stringify({ Value: [] })), 0];
+    }
+    throw Error(cmd);
+  };
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { __TAURI_INTERNALS__: { invoke } },
+  });
+  t.after(() => {
+    Reflect.deleteProperty(globalThis, "window");
+  });
+  t.mock.method(
+    GraphClient.prototype,
+    "request",
+    async (path: string, method = "GET") => {
+      assert.equal(method, "GET");
+      if (path.includes("?cursor=1"))
+        return { value: [], "@odata.deltaLink": path };
+      if (path.endsWith("/lists/delta"))
+        return {
+          "@odata.deltaLink":
+            "https://graph.microsoft.com/v1.0/me/todo/lists/delta?cursor=1",
+          value: [
+            {
+              id: "in",
+              displayName: "Inbox",
+              wellknownListName: "defaultList",
+            },
+          ],
+        };
+      if (path.includes("/tasks/delta"))
+        return {
+          value: [
+            {
+              id: "t",
+              title: "Imported",
+              hasAttachments: false,
+              status: "notStarted",
+            },
+          ],
+          "@odata.deltaLink":
+            "https://graph.microsoft.com/v1.0/me/todo/lists/in/tasks/delta",
+        };
+      return { value: [] };
+    },
+  );
+  const result = await syncMicrosoft(
+    workspace,
+    sync,
+    account,
+    "test",
+    "pull",
+    async () => {},
+    () => {},
+    {},
+    "org",
+  );
+  assert.equal(result.groupsPaused, true);
+  assert.equal(result.organizationAvailable, true);
+  assert.deepEqual(workspace.groups, [group]);
+  assert.equal(workspace.lists[0]!.groupId, group.id);
+  assert.equal(sync.organization, undefined);
+  assert.equal(workspace.tasks[0]?.title, "Imported");
+  const run = () =>
+    syncMicrosoft(
+      workspace,
+      sync,
+      account,
+      "test",
+      "pull",
+      async () => {},
+      () => {},
+      {},
+      "org",
+    );
+  auxiliaryReads = 0;
+  const cached = await run();
+  assert.equal(cached.layoutChecked, false);
+  assert.equal(cached.daysChecked, false);
+  assert.equal(auxiliaryReads, 0);
+  sync.dayCheck = Date.now() - 600001;
+  assert.equal((await run()).daysChecked, true);
+  assert.equal(auxiliaryReads, 1);
+  workspace.groups[0]!.name = "Renamed";
+  assert.equal((await run()).layoutChecked, true);
+  assert.equal(auxiliaryReads, 3);
 });

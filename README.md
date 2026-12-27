@@ -1,66 +1,42 @@
 # myTodo
 
-[![支持自动化测试：Node.js 和 Rust](https://img.shields.io/badge/Automated%20tests-Node.js%20%2B%20Rust-2563eb)](#验证)
+[![Windows CI][ci-badge]][ci]
+[![Rust 2021][rust-badge]](desktop/Cargo.toml)
+[![Tauri 2][tauri-badge]](desktop/tauri.conf.json)
+[![Vue 3][vue-badge]](package.json)
+[![AGPL-3.0][license-badge]](LICENSE)
 
-面向 Windows 的 Microsoft To Do 增强客户端。Tauri 将 Vue 界面打进 EXE，通过微软账号直接使用 Microsoft Graph，无需部署应用服务器。也可选择独立的本机工作区。
+myTodo 是 Windows 上的 Microsoft To Do 增强客户端。可以离线管理任务，也可以登录微软账号直接双向同步，无需自建服务器。
 
-## 构建与运行
+## 功能
 
-使用 Node.js 22.13 以上、Rust stable、MSVC 构建工具和 WebView2。将 [rust-desktop](https://github.com/axdhy/rust-desktop) 的 1.4.0 兼容源码放在项目旁的 `../lib/rust-desktop`，保留 Cargo 相对路径。
+- **任务管理** 支持起止日期、提醒、重复规则、步骤备注和附件。
+- **永久离线** 无需登录。可一键导入已记住账号的本机缓存，离线副本不会上传到微软。
+- **多账号同步** 各账号独立存储。首次拉取后按增量同步，遇到冲突时可选择保留的版本。
+
+分组、清单排序和“我的一天”依赖微软非公开接口，部分账号不可用。详见[同步与冲突处理](docs/sync.md)。
+
+## 快速开始
+
+在 Windows 上安装 Node.js 22.13+、Rust stable、MSVC 构建工具和 WebView2。将 [rust-desktop 1.4.0 源码][runtime] 解压到项目旁的 `../lib/rust-desktop`，确保该目录下有 `Cargo.toml`。
+
+在 myTodo 根目录运行以下命令。
 
 ```powershell
-npm ci
 .\build.ps1
 .\target\release\myTodo.exe
 ```
 
-调试版运行 `.\build.ps1 -Profile debug`，启动 `.\target\debug\myTodo.exe`。两个目录存放可运行的成品，Cargo 编译缓存保留在 `desktop/target`。
+首次启动可直接选择永久离线模式。自行构建的客户端要启用微软登录，请先[配置微软应用](docs/accounts.md#微软登录)。
 
-`npm run dev` 只预览本机界面。微软登录和网络请求依赖桌面运行时。
+## 更多文档
 
-## 微软登录
+[账号与数据](docs/accounts.md) · [开发与自动化测试](CONTRIBUTING.md) · [许可证](LICENSE)
 
-1. 在 Microsoft Entra 应用注册中选择要支持的账号类型。需要登录个人账号时，注册必须支持个人 Microsoft 账号。在身份验证中添加“移动和桌面应用程序”平台，注册回调地址 `http://localhost`。
-2. 添加 Microsoft Graph 委托权限 `User.Read`、`Tasks.ReadWrite`。客户端同时请求 `offline_access` 以便在重启后续期。不要创建或填写客户端密码。
-3. 由应用维护者在 Windows 本机配置文件 `%APPDATA%\org.mytodo.local\microsoft-client-id.txt` 中预置公共客户端 ID。登录页不显示此配置。用户选择“使用 Microsoft 登录”，在默认浏览器中选择账号并授权。客户端通过临时本机端口接收回调，使用 [PKCE 授权码流程](https://learn.microsoft.com/entra/identity-platform/v2-oauth2-auth-code-flow) 完成登录。
-4. 首次登录后，刷新令牌按应用和账号保存在当前用户的 Windows 凭据管理器中，访问令牌只在内存中。应用在本机记录账号标识、显示名称和上次选择，重启自动打开上次的工作区。
-5. 点击顶栏“切换账号”可直接打开已记住的账号或添加其他账号。在账号选择页点击“退出登录”删除对应的本机凭据，保留该账号的任务缓存和未同步修改，不会退出系统浏览器中的微软账号。授权到期时请重新选择“使用 Microsoft 登录”。
-6. 微软账号连续 7 天（168 小时）未使用后需要重新登录。打开同步工作区或在其中操作会更新计时，后台同步和离线导入不会延期。微软撤销授权或凭据丢失时可能需要提前登录。
-
-## 永久离线模式
-
-系统报告断网时进入独立的永久离线区。重新联网后仍停留在离线区，需手动切换至微软账号。永久离线区没有同步入口，不向微软上传数据。切换账号不会迁移离线任务。
-
-在永久离线区侧栏点击对应账号的“一键导入”，只读取本机已记住账号的缓存，包含微软工作区已在本机保存的待同步修改和已下载附件。无需联网，不请求微软接口，不复制同步绑定。导入按账号和任务去重，后续导入只增加新任务，不覆盖离线修改。退出登录后不再提供该账号的导入入口，已导入副本保留。
-
-工作区和附件按微软账号 ID 存入当前 Windows 用户的 WebView2 IndexedDB。本机模式使用单独的工作区，不会自动合并或上传。本地存储没有额外的账号级加密，共用设备时建议使用独立的 Windows 用户。导出的 JSON 含备注和附件，请妥善保存。
-
-## 同步边界
-
-- 首次导入只读取微软任务。微软工作区已有数据时，默认在打开该工作区和每分钟尝试双向同步，编辑备注或解决冲突时延后。关闭自动同步后请手动同步。侧栏可关闭自动同步、仅拉取或立即双向同步。只有本机保存成功并不表示已写回微软。
-- 首次同步全量读取。之后启动、自动同步、立即双向同步和仅拉取都复用当前账号的清单及各清单任务增量游标。单个游标失效时只重建对应范围。清单增量接口不可用时改为核对清单目录。核对未改动的任务时复用已验证的本机详情，子项补查每分钟最多 16 项，从超过 30 分钟未检查的任务中分批选取。分组、排序和“我的一天”在同步时每 10 分钟核对一次，本机相关变更提前核对。只在官方端修改的子项可能延后显示。
-- 如果需要立即核对全部数据，在侧栏展开 Microsoft To Do，选择“完整重新同步（仅拉取）”。该操作重建增量游标，保留本地待上传修改、删除记录和冲突检查，不向微软写入。
-- 清单、任务字段、重复、步骤、步骤备注及附件通过 Graph 处理。步骤备注使用任务正文中的 myTodo 标记区，只有完整且大小写匹配的 myTodo 标记才会解析为步骤备注。分组、清单排序和“我的一天”依赖微软非公开接口及额外的 Outlook Tasks 权限，部分账号无法使用。不可用时保留本机数据并提示。主题、视图偏好等仅存本机。
-- 同字段冲突和删除与修改冲突需选择保留版本。若创建请求中断，请在侧栏点击“核对创建结果”，对照 Microsoft To Do 选择关联已有项。只有确认微软未创建时才重新提交。同名条目不会自动合并。核对前暂缓上传该项及子项、导入同一父级下可能匹配的微软项和执行 Graph 删除，其他任务仍可同步。不要手工删除或修改同步记录。请定期导出本机数据备份。
-- 没有内置个人部署地址、应用密钥或远程执行组件。发布时请勿携带本机配置、数据库、日志、导出文件或历史备份。
-
-## 验证
-
-支持本地自动化测试。按上方构建说明准备依赖后，在项目根目录运行以下命令，无需登录微软账号。
-
-| 命令 | 验证范围 |
-| --- | --- |
-| `npm run test:cdp` | Windows Debug 客户端启动检查，自动执行内嵌 CDP 脚本，运行前先退出客户端 |
-| `npm test` | 任务、重复规则、离线隔离、模拟微软同步与冲突处理 |
-| `npm run build` | TypeScript 类型检查和前端生产构建 |
-| `cargo test --release --locked --manifest-path desktop/Cargo.toml` | 桌面窗口、授权回调、凭据管理与 Graph 请求限制 |
-
-Windows Debug 默认显示红底白 D 包角。运行 `cargo build --locked --manifest-path desktop/Cargo.toml --features hide-debug-corner` 可隐藏包角。Release 始终使用原图标。
-
-Windows Debug 启动即开放本机 CDP，默认地址为 http://127.0.0.1:9222/json/list ，占用时查看控制台实际端口。本机程序可通过该接口操作客户端，仅在可信环境使用。Release 不编入该调试入口。
-
-可在启动前通过 PowerShell 设置 `$env:RUST_DESKTOP_CDP_PORT = "9527"`，重启 Debug 客户端生效。也可在创建首个窗口前调用 `DesktopConfig::cdp_port(std::num::NonZeroU16::new(9527).unwrap())`，有效环境变量优先。端口范围为 1–65535，默认 9222。端口被占用时依次尝试后续最多 100 个端口，不超过 65535。
-
-要验证真实账号，先在默认清单中准备标题以 `myTodo ` 开头的唯一测试任务，只保留一个已完成步骤。设置环境变量 `MYTODO_PROBE_TASK` 和 `MYTODO_PROBE_STEP` 为对应名称，再运行 `npm run test:cdp -- -Live`。该命令会临时改名、同步、回读微软数据、恢复原名并重启核验。只检查本地保存结果可用 `-RecheckOnly`。常规发布构建不启用 CDP 测试入口。
-
-真实账号上线前请在专用测试列表中验证两端分别新增、编辑、完成与删除，再核对附件、步骤备注、分组、“我的一天”和冲突处理。不同账号类型需分别验收。
+[ci-badge]: https://github.com/axdhy/myTodo/actions/workflows/ci.yml/badge.svg?branch=main
+[ci]: https://github.com/axdhy/myTodo/actions/workflows/ci.yml
+[rust-badge]: https://img.shields.io/badge/Rust-2021-93450a?logo=rust
+[tauri-badge]: https://img.shields.io/badge/Tauri-2-24c8db?logo=tauri
+[vue-badge]: https://img.shields.io/badge/Vue-3-35495e?logo=vuedotjs
+[license-badge]: https://img.shields.io/badge/license-AGPL--3.0-39764d
+[runtime]: https://github.com/axdhy/rust-desktop/archive/5df24e7c9908ffcbad2addc6ba935eef7ba5a186.zip

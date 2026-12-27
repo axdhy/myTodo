@@ -1,0 +1,46 @@
+name: Windows CI
+
+on:
+  pull_request:
+    branches: [main, 'feature*']
+  push:
+    branches: [main, 'feature*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Windows checks
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: myTodo
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: myTodo
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: axdhy/rust-desktop
+          ref: 5df24e7c9908ffcbad2addc6ba935eef7ba5a186 # 1.4.0
+          path: lib/rust-desktop
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm ci --replace-registry-host=always
+      - run: npm test
+      - run: npm run build
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --manifest-path desktop/Cargo.toml -- --check
+      - run: cargo +stable clippy --locked --manifest-path desktop/Cargo.toml --all-targets --all-features -- -D warnings
+      - run: cargo +stable test --locked --manifest-path desktop/Cargo.toml
+      - run: cargo +stable build --release --locked --manifest-path desktop/Cargo.toml

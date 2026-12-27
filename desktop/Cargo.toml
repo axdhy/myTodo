@@ -1,20 +1,22 @@
 [package]
 name = "mytodo-desktop"
-version = "0.1.4"
+version = "0.1.6"
 edition = "2021"
 
 [build-dependencies]
+desktop-updater = { path = "../../lib/rust-desktop/crates/desktop-updater", version = "=1.4.0" }
 tauri-build = "2"
 
 [dependencies]
 tauri = "2"
 log = "0.4"
-rust-desktop = { path = "../../lib/rust-desktop", version = "=1.2.0" }
+rust-desktop = { path = "../../lib/rust-desktop", version = "=1.4.0" }
 tauri-plugin-http = "2"
 tokio = { version = "1.55.0", features = ["net", "io-util", "time", "sync", "macros"] }
 open = "5"
 
 [features]
+hide-debug-corner = []
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 

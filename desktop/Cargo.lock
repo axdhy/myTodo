@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-core"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "log",
  "serde",
@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "desktop-runtime"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "desktop-core",
  "serde",
@@ -753,8 +753,9 @@ dependencies = [
 
 [[package]]
 name = "desktop-updater"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
+ "ico",
  "toml",
 ]
 
@@ -2121,8 +2122,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "mytodo-desktop"
-version = "0.1.4"
+version = "0.1.6"
 dependencies = [
+ "desktop-updater",
  "log",
  "open",
  "rust-desktop",
@@ -2965,13 +2967,15 @@ dependencies = [
 
 [[package]]
 name = "rust-desktop"
-version = "1.2.0"
+version = "1.4.0"
 dependencies = [
  "desktop-core",
  "desktop-runtime",
  "desktop-updater",
  "serde_json",
  "tauri",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]

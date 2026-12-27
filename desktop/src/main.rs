@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 mod browser_login;
 mod graph;
 mod placement;
@@ -25,21 +25,8 @@ fn desktop_config(title: String) -> DesktopConfig {
     }
 }
 
-fn read_client_id(dir: &std::path::Path) -> Option<String> {
-    let raw = std::fs::read_to_string(dir.join("microsoft-client-id.txt")).ok()?;
-    let id = raw.trim();
-    (id.len() == 36
-        && id.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        }))
-    .then(|| id.to_owned())
-}
-
-#[tauri::command]
-fn microsoft_client_id(app: tauri::AppHandle) -> Option<String> {
-    read_client_id(&app.path().app_data_dir().ok()?)
-}
+mod client_id;
+use client_id::microsoft_client_id;
 
 fn start() {
     let context = tauri::generate_context!();
@@ -75,7 +62,7 @@ fn start() {
             browser_login::microsoft_token,
             graph::graph_read,
             vault::session_secret,
-            microsoft_client_id
+            client_id::microsoft_client_id
         ])
         .plugin(tauri_plugin_http::init())
         .setup(move |app| setup(app, desktop.config()))
@@ -144,6 +131,19 @@ fn setup(app: &mut tauri::App, runtime: &DesktopConfig) -> Result<(), Box<dyn st
         log::warn!("Cannot restore display placement: {e}");
     }
     runtime.install_tray(app)?;
+    #[cfg(all(windows, desktop_debug))]
+    {
+        let task = std::env::var("MYTODO_PROBE_TASK").unwrap_or_default();
+        let step = std::env::var("MYTODO_PROBE_STEP").unwrap_or_default();
+        let recheck = std::env::args().any(|arg| arg == "--cdp-recheck");
+        let live = std::env::args().any(|arg| arg == "--cdp-live");
+        rust_desktop::cdp::run_if_requested(
+            &window,
+            include_str!("../../tests/live/cdp.js"),
+            rust_desktop::cdp::json!([task, step, recheck, live]),
+            std::time::Duration::from_secs(if live { 1050 } else { 60 }),
+        );
+    }
     log::info!("Tray initialized, visible={:?}", window.is_visible().ok());
     Ok(())
 }

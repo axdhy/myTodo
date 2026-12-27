@@ -62,7 +62,7 @@ export function useWorkspace(session: Account) {
       !ready.value ||
       busy.value ||
       document.querySelector(
-        ".modal-overlay,.popup,.sorting-steps,[contenteditable=true]:focus",
+        "dialog[open],.modal-overlay,.popup,.sorting-steps,[contenteditable=true]:focus",
       )
     )
       return;

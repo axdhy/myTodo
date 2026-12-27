@@ -583,14 +583,51 @@ function promoteStep(id: string) {
   };
   toast.value = "步骤已提升为同一列表中的任务";
 }
+const deleteDialog = ref<HTMLDialogElement>();
+const deletion = ref<{ title: string; label: string; apply: () => void }>();
+async function askDelete(title: string, label: string, apply: () => void) {
+  if (deletion.value || locked.value) return;
+  const original = w.tasks;
+  context.value = null;
+  menu.value = "";
+  deletion.value = {
+    title,
+    label,
+    apply: () => {
+      if (locked.value || w.tasks !== original) {
+        toast.value = "任务已更新，请重新核对后删除";
+        undo.value = null;
+        return;
+      }
+      apply();
+    },
+  };
+  await nextTick();
+  if (deleteDialog.value) {
+    deleteDialog.value.returnValue = "";
+    deleteDialog.value.showModal();
+  }
+}
+function finishDeletion() {
+  const request = deletion.value;
+  deletion.value = undefined;
+  if (deleteDialog.value?.returnValue === "delete") request?.apply();
+}
 function bulk(action: string) {
   const tasks = w.tasks.filter((t) => multi.value.includes(t.id));
   if (action === "delete") {
-    if (!confirm("删除选中的 " + tasks.length + " 个任务？")) return;
-    w.tasks = w.tasks.filter((t) => !multi.value.includes(t.id));
-    undo.value = () => w.tasks.push(...tasks);
-    toast.value = "已删除 " + tasks.length + " 个任务";
-    multi.value = [];
+    if (!tasks.length) return;
+    const ids = new Set(tasks.map((t) => t.id));
+    void askDelete(
+      "删除选中的 " + tasks.length + " 个任务？",
+      "删除任务",
+      () => {
+        w.tasks = w.tasks.filter((t) => !ids.has(t.id));
+        undo.value = () => w.tasks.push(...tasks);
+        toast.value = "已删除 " + tasks.length + " 个任务";
+        multi.value = [];
+      },
+    );
   } else
     for (const t of tasks) {
       if (action === "complete" && !t.completed) toggle(t);
@@ -683,10 +720,16 @@ function confirmDialog() {
   modal.value = "";
 }
 function deleteTask(id: string) {
-  if (w.settings.confirmDelete && !confirm("删除此任务？")) return;
-  undo.value = removeTask(id) || null;
-  toast.value = "任务已删除";
-  context.value = null;
+  const target = w.tasks.find((t) => t.id === id);
+  if (!target) return;
+  const apply = () => {
+    undo.value = removeTask(id) || null;
+    toast.value = "任务已删除";
+    context.value = null;
+  };
+  if (w.settings.confirmDelete)
+    void askDelete("删除“" + target.title + "”？", "删除任务", apply);
+  else apply();
 }
 function setDue(t: Task, days: 0 | 1 | null) {
   const date = new Date(today() + "T00:00:00Z");
@@ -789,10 +832,13 @@ async function deleteList() {
   if (!currentList.value || !canManageList.value || active.value === "inbox")
     return;
   const id = active.value;
-  if (!confirm("删除此列表及其中的任务？")) return;
-  w.tasks = w.tasks.filter((t) => t.listId !== id);
-  w.lists = w.lists.filter((l) => l.id !== id);
-  navigate("inbox");
+  const list = currentList.value;
+  await askDelete("删除列表“" + list.name + "”？", "删除列表", () => {
+    if (currentList.value !== list || !canManageList.value) return;
+    w.tasks = w.tasks.filter((t) => t.listId !== id);
+    w.lists = w.lists.filter((l) => l.id !== id);
+    navigate("inbox");
+  });
 }
 function reorder(id: string) {
   const from = w.tasks.find((t) => t.id === dragged.value),
@@ -849,6 +895,7 @@ function printList() {
   menu.value = "";
 }
 function keydown(e: KeyboardEvent) {
+  if (deletion.value) return;
   if (locked.value || conflict.value) return;
   if (reviewing.value) {
     if (e.key === "Escape") reviewing.value = false;
@@ -1914,6 +1961,31 @@ onUnmounted(() => {
         >
       </section>
     </div>
+    <dialog
+      ref="deleteDialog"
+      class="delete-confirm"
+      aria-labelledby="delete-heading"
+      aria-describedby="delete-warning"
+      @close="finishDeletion"
+      @click.self="deleteDialog?.close()"
+    >
+      <form v-if="deletion" method="dialog">
+        <h2 id="delete-heading">{{ deletion.title }}</h2>
+        <p id="delete-warning">
+          {{
+            deletion.label === "删除列表"
+              ? "列表中的所有任务也将被删除，无法撤销。"
+              : props.account.tokens
+                ? "同步后，Microsoft To Do 中的任务也会删除。"
+                : "任务及其步骤和附件将一并删除。"
+          }}
+        </p>
+        <footer>
+          <button autofocus value="cancel">取消</button
+          ><button value="delete">{{ deletion.label }}</button>
+        </footer>
+      </form>
+    </dialog>
     <div v-if="toast" class="toast">
       {{ toast
       }}<button
@@ -1949,6 +2021,63 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.delete-confirm {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(344px, calc(100vw - 32px));
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow:
+    0 14px 38px #0004,
+    0 2px 6px #0002;
+}
+.delete-confirm::backdrop {
+  background: rgb(0 0 0 / 38%);
+}
+.delete-confirm form {
+  padding: 22px 20px 32px;
+}
+.delete-confirm h2 {
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.5;
+  margin: 0;
+  overflow-wrap: anywhere;
+  max-height: 30vh;
+  overflow: auto;
+}
+.delete-confirm p {
+  font-size: 15px;
+  line-height: 1.5;
+  margin: 12px 0 34px;
+  color: color-mix(in srgb, var(--text) 75%, var(--surface));
+}
+.delete-confirm footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.delete-confirm button {
+  background: var(--line);
+  font-weight: 600;
+  font-size: 15px;
+  padding: 0 14px;
+  height: 38px;
+  border-radius: 5px;
+}
+.delete-confirm button[value="delete"] {
+  background: #b10e09;
+  color: white;
+}
+.delete-confirm button:hover {
+  filter: brightness(0.92);
+}
+
 .create-review {
   border-top: 1px solid var(--line);
   padding: 14px 0;

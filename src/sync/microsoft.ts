@@ -1431,6 +1431,10 @@ export function graphRemote(
         throw new SyncConflict(
           "附件内容或名称不能原地修改，请移除后添加新文件。",
         );
+      // A name-only checklist PATCH can silently clear a completed step.
+      const renameStep =
+        _e.kind === "step" && Object.hasOwn(patch, "displayName");
+      if (renameStep) patch = { ...patch, isChecked: _e.fields.isChecked };
       const patchBody = Object.fromEntries(
         Object.entries(patch).map(([key, value]) => [
           key,
@@ -1447,6 +1451,16 @@ export function graphRemote(
         body,
         _e.raw?.["@odata.etag"] as string | undefined,
       );
+      if (renameStep) {
+        const actual =
+          typeof updated?.isChecked === "boolean"
+            ? updated
+            : await client.request(path);
+        if (actual.isChecked !== _e.fields.isChecked)
+          throw new SyncConflict(
+            "微软返回的步骤完成状态与预期不一致，请核对后再同步。",
+          );
+      }
       if (updated?.id && _e.raw) Object.assign(_e.raw, updated);
     },
     async remove(_kind, path) {

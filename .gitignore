@@ -48,3 +48,6 @@ mytodo-backup*.json
 *.exe
 *.dmp
 *.bak
+
+# Local automation artifacts and account state
+/.e2e-local/

@@ -431,6 +431,31 @@ test("full task metadata survives pull, local serialization and repeat upload wi
   );
 });
 
+test("renaming a step sends the merged completion state and detects a server reset", async () => {
+  for (const checked of [true, false]) {
+    const client = new GraphClient("test", async (_, options) => {
+      const body = JSON.parse(String(options?.body));
+      assert.deepEqual(body, { displayName: "Edited", isChecked: checked });
+      return json({ id: "s", ...body, isChecked: !checked });
+    });
+    const remote = graphRemote(client, emptyWorkspace());
+    await assert.rejects(
+      remote.update(
+        {
+          id: "s",
+          kind: "step",
+          parent: "t",
+          fields: { displayName: "Edited", isChecked: checked },
+        },
+        "/v1.0/me/todo/lists/l/tasks/t/checklistItems/s",
+        "t",
+        { displayName: "Edited" },
+      ),
+      /步骤完成状态/,
+    );
+  }
+});
+
 test("known single-value extended properties are expanded by escaped ID and merged without dropping values", async () => {
   const ids = [
     "String {00000000-0000-0000-0000-000000000000} Name First",

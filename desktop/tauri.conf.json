@@ -1,6 +1,6 @@
 {
   "productName": "myTodo",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "identifier": "org.mytodo.local",
   "app": {
     "windows": []

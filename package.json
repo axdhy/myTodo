@@ -1,0 +1,40 @@
+{
+  "name": "mytodo",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "test:cdp": "powershell.exe -NoProfile -File tests/live/cdp.ps1",
+    "dev": "vite",
+    "build": "vue-tsc -b && vite build",
+    "typecheck": "vue-tsc -b",
+    "test": "tsx --test tests/*.test.ts",
+    "desktop": "npm run desktop:build && target\\release\\myTodo.exe",
+    "desktop:build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./build.ps1"
+  },
+  "dependencies": {
+    "@noble/hashes": "^2.5.1",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-http": "^2.10.0",
+    "@tiptap/extension-link": "^3.32.2",
+    "@tiptap/extension-underline": "^3.32.2",
+    "@tiptap/starter-kit": "^3.32.2",
+    "@tiptap/vue-3": "^3.32.2",
+    "dompurify": "^3.5.2",
+    "fast-deep-equal": "^3.1.5",
+    "htmlparser2": "^12.0.0",
+    "lucide-vue-next": "^0.577.0",
+    "vue": "^3.5.44"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "@vitejs/plugin-vue": "^6.0.10",
+    "@vue/tsconfig": "^0.9.1",
+    "jsdom": "^26.1.0",
+    "prettier": "^3.9.10",
+    "tsx": "^4.23.15",
+    "typescript": "~6.0.3",
+    "vite": "^8.3.5",
+    "vue-tsc": "^3.3.13"
+  }
+}

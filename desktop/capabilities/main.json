@@ -1,0 +1,22 @@
+{
+  "identifier": "main",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    {
+      "identifier": "http:default",
+      "allow": [
+        {
+          "url": "https://login.microsoftonline.com/common/oauth2/v2.0/*"
+        },
+        {
+          "url": "https://graph.microsoft.com/v1.0/*"
+        },
+        {
+          "url": "https://substrate.office.com/todob2/api/v1/*"
+        }
+      ]
+    }
+  ]
+}
